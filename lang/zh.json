@@ -129,6 +129,7 @@
     "yes": "是的",
     "email_placeholder": "输入邮箱地址",
     "send": "发送",
+    "sending": "正在发送…",
     "back": "← 返回",
     "auto_return": "自动返回",
     "sec": "秒"
@@ -158,6 +159,8 @@
     "sbp_timeout": "等待超时",
     "invalid_email": "请输入有效的邮箱地址",
     "receipt_sent": "收据已发送至 {email}",
+    "receipt_pending": "财政数据运营商提供直达链接后，收据将发送至 {email}",
+    "receipt_send_failed": "无法发送收据，请重试。",
     "ticket_error": "创建门票失败"
   }
 }
