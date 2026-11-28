@@ -128,6 +128,7 @@
     "yes": "Yes",
     "email_placeholder": "Enter email",
     "send": "SEND",
+    "sending": "SENDING…",
     "back": "← Back",
     "auto_return": "Auto-return in",
     "sec": "sec."
@@ -157,6 +158,8 @@
     "sbp_timeout": "Waiting time expired",
     "invalid_email": "Enter a valid email",
     "receipt_sent": "Receipt sent to {email}",
+    "receipt_pending": "The receipt will be sent to {email} when the OFD provides its direct link",
+    "receipt_send_failed": "Unable to send the receipt. Please try again.",
     "ticket_error": "Ticket creation error"
   }
 }
