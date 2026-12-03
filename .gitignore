@@ -6,3 +6,6 @@ __pycache__
 .env
 cache/
 prints/
+
+.env.*
+!.env.example

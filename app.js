@@ -4690,29 +4690,71 @@ function receiptBackToButtons() {
   startSuccessCountdown();
 }
 
+var receiptEmailSending = false;
+
 function receiptSendEmail() {
+  if (receiptEmailSending) return;
   var email = document.getElementById('receipt-email-input').value.trim();
   if (!email || email.indexOf('@') === -1 || email.indexOf('.') === -1) {
     showAlert(t('alerts.invalid_email'));
     return;
   }
 
-  // Send receipt via Eskimos API
+  if (!lastPaymentCode) {
+    showAlert(t('alerts.receipt_send_failed'));
+    return;
+  }
+
+  var emailForm = document.getElementById('success-receipt-email');
+  var controls = emailForm ? emailForm.querySelectorAll('button') : [];
+  var sendButton = document.getElementById('receipt-send-button');
+  var completed = false;
+  receiptEmailSending = true;
+  for (var index = 0; index < controls.length; index++) controls[index].disabled = true;
+  if (sendButton) sendButton.textContent = t('success.sending');
+
+  function finish(deliveryStatus) {
+    if (completed) return;
+    completed = true;
+    receiptEmailSending = false;
+    for (var index = 0; index < controls.length; index++) controls[index].disabled = false;
+    if (sendButton) sendButton.textContent = t('success.send');
+    if (deliveryStatus === 'sent' || deliveryStatus === 'pending') {
+      showAlert(t(deliveryStatus === 'pending' ? 'alerts.receipt_pending' : 'alerts.receipt_sent', { email: email }));
+      goToMainFromSuccess();
+    } else {
+      showAlert(t('alerts.receipt_send_failed'));
+    }
+  }
+
+  // Only acknowledge delivery after the API confirms sending or durable queuing.
   var xhr = new XMLHttpRequest();
   xhr.open('POST', LOCAL_SERVER + '/api/tickets/email', true);
   xhr.setRequestHeader('Content-Type', 'application/json');
   xhr.timeout = 10000;
   xhr.onload = function() {
-    console.log('[EMAIL] Sent to ' + email + ', payment_code=' + lastPaymentCode);
+    try {
+      var data = JSON.parse(xhr.responseText);
+      if (xhr.status < 200 || xhr.status >= 300 || !data || data.status !== 'ok') {
+        finish('failed');
+        return;
+      }
+      finish(data.delivery_status === undefined ? 'sent' : data.delivery_status);
+    } catch (error) {
+      finish('failed');
+    }
   };
-  xhr.onerror = function() { console.error('[EMAIL] Network error'); };
-  xhr.send(JSON.stringify({
-    terminal_payment_code: lastPaymentCode,
-    payers_email: email
-  }));
-
-  showAlert(t('alerts.receipt_sent', { email: email }));
-  goToMainFromSuccess();
+  xhr.onerror = function() { finish('failed'); };
+  xhr.ontimeout = function() { finish('failed'); };
+  xhr.onabort = function() { finish('failed'); };
+  try {
+    xhr.send(JSON.stringify({
+      terminal_payment_code: lastPaymentCode,
+      payers_email: email
+    }));
+  } catch (error) {
+    finish('failed');
+  }
 }
 
 function goToMainFromSuccess() {
