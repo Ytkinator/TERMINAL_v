@@ -1,5 +1,6 @@
 """Start the VG kiosk locally. Default to an isolated equipment-free rehearsal."""
 import argparse
+import base64
 import http.server
 import io
 import json
@@ -67,6 +68,17 @@ class LocalOnly:
 def catalog_page():
     """Deliver one complete local startup document, including script dependencies in order."""
     html = (ROOT / 'vg-home.html').read_bytes()
+    # Edge can keep a failed image request for the entire kiosk session.
+    # Deliver the four menu photos with the document, even on a cold start.
+    for name in ('centenary-skipass.webp', 'centenary-lockers.webp', 'centenary-rent.webp', 'tariffs.webp'):
+        path = 'images/vg/' + name
+        try:
+            image = (ROOT / path).read_bytes()
+        except OSError:
+            # Keep the menu usable and let the browser retry the original URL.
+            continue
+        html = html.replace(f'src="/{path}"'.encode(),
+                            b'src="data:image/webp;base64,' + base64.b64encode(image) + b'"')
     for name in ('lucide.min.js', 'qrcode.min.js', 'vg-payment.js', 'vg-rent.js', 'vg-pass.js', 'vg-home.js'):
         tag = f'<script defer src="/{name}"></script>'.encode()
         source = (ROOT / name).read_bytes()
@@ -77,6 +89,9 @@ def catalog_page():
 
 
 class Kiosk(LocalOnly, server.TerminalHandler):
+    # The Windows MIME registry can omit WebP.
+    extensions_map = {**server.TerminalHandler.extensions_map, '.webp': 'image/webp'}
+
     def send_head(self):
         # SimpleHTTPRequestHandler would also publish .env, source and saved tickets.
         path = Path(self.translate_path(self.path)).resolve()

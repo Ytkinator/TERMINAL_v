@@ -1,7 +1,9 @@
+import base64
 import http.client
 import http.server
 import json
 import os
+import re
 import threading
 import unittest
 from unittest.mock import patch
@@ -62,6 +64,23 @@ class KioskTests(unittest.TestCase):
         for path in ['/.env', '/.git/config', '/server.py', '/prints/', '/cache/', '/tests/vg_catalog.json']:
             for method in ('GET', 'HEAD'):
                 self.assertEqual(self.request(method, path)[0], 404)
+
+    def test_menu_photos_are_in_the_startup_document(self):
+        self.start_server(vg.Kiosk)
+        self.httpd.catalog_only = True
+        status, html = self.request('GET', '/')
+        self.assertEqual(status, 200)
+        cards = dict(re.findall(rb'<button data-action="(\w+)"><img src="data:image/webp;base64,([^"]+)"', html))
+        expected = {b'pass': 'centenary-skipass', b'storage': 'centenary-lockers',
+                    b'rent': 'centenary-rent', b'rates': 'tariffs'}
+        self.assertEqual(cards.keys(), expected.keys())
+        for action, name in expected.items():
+            path = f'images/vg/{name}.webp'
+            self.assertNotIn(f'href="/{path}"'.encode(), html)
+            self.assertEqual(base64.b64decode(cards[action], validate=True), (vg.ROOT / path).read_bytes())
+        with closing(http.client.HTTPConnection('localhost', self.httpd.server_port, timeout=3)) as client:
+            client.request('HEAD', '/images/vg/centenary-rent.webp')
+            self.assertEqual(client.getresponse().getheader('Content-Type'), 'image/webp')
 
     @patch.object(vg.server.urllib.request, 'urlopen', side_effect=AssertionError)
     @patch.object(vg.bank, 'send_to_dc', side_effect=AssertionError)

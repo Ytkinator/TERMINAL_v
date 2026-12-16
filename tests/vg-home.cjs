@@ -61,6 +61,10 @@ const base = 'http://localhost:19998';
     assert.doesNotMatch(await page.innerText('footer'),/Оплата|Воробьёвы горы/);
     assert(await page.locator('.byline img').evaluate(i=>i.naturalWidth>0));
     assert(await page.locator('.hero img').evaluate(i=>i.naturalHeight>=i.clientHeight));
+    const photos = page.locator('.cards button img');
+    assert.equal(await photos.count(),4);
+    await photos.evaluateAll(images => Promise.all(images.map(image => image.decode())));
+    assert(await photos.evaluateAll(images => images.every(i => i.naturalWidth && i.clientWidth && i.clientHeight)));
     for (const name of ['pass','storage','rent','map','rates']) {
       await action(name);
       await page.locator('h1').waitFor();
