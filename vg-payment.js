@@ -39,6 +39,8 @@ const kioskPayment = (() => {
       fulfilled:['Оплата прошла','circle-check',done[session.kind]],
       cancelled:['Оплата отменена','circle-x','Для нового заказа выберите услугу на главном экране.'],
       expired:['Время оплаты истекло','clock','Если вы уже оплатили заказ, обратитесь в кассу.'],
+      card_expired:['Срок действия скипасса истёк','circle-alert','Для продления обратитесь в кассу. Вы можете пополнить другой действующий скипасс. Деньги не списаны.'],
+      wallet_rejected:['Не удалось подтвердить пополнение','circle-alert','Проверьте сумму и скипасс. Если ошибка повторится, обратитесь в кассу.'],
       changed:['Условия заказа изменились','refresh-cw','Проверьте тариф и сумму перед новым заказом.'],
       conflict:['Настройки изменились','refresh-cw','Выберите услугу заново через пару минут.'],
       failed:['Не удалось завершить заказ','circle-alert','Если деньги списаны, не платите повторно. Обратитесь в кассу.'],
@@ -46,7 +48,10 @@ const kioskPayment = (() => {
       processing:['Оплата получена','clock','Заказ ещё обрабатывается. Не платите повторно. Если возникнут вопросы, обратитесь в кассу.'],
       review:['Нужно проверить оплату','circle-alert','Не платите повторно. Обратитесь в кассу для проверки заказа.']
     };
-    notice(session, ...(messages[state] || messages.review),homeButton);
+    const actions = state==='card_expired' || state==='wallet_rejected'
+      ? '<div class="orderActions">'+homeButton+'<button class="primary" data-checkout="storage">К выбору суммы</button></div>'
+      : homeButton;
+    notice(session, ...(messages[state] || messages.review),actions);
     activity();
   }
 
@@ -104,6 +109,9 @@ const kioskPayment = (() => {
       return wait(session);
     }
     session.errors=0;
+    if (state==='changed' && previous==='starting' && session.kind==='wallet') {
+      return finish(session,result.reason==='card_expired'?'card_expired':'wallet_rejected');
+    }
     if (['changed','conflict'].includes(state)) return finish(session,previous==='starting'?state:'review');
     if (result.amount!==session.amount || result.mode!==session.mode ||
         (result.provider??null)!==session.provider || !Number.isSafeInteger(result.reference) ||
@@ -144,6 +152,9 @@ const kioskPayment = (() => {
   }
 
   document.addEventListener('click',e=>{
+    if (e.target.closest('[data-checkout="storage"]') && current?.kind==='wallet' && current.phase==='end') {
+      openView('storage',current.amount);
+    }
     if (e.target.closest('[data-checkout="cancel"]')) cancel(current);
   });
   document.addEventListener('cancel',e=>{ if (current) e.preventDefault(); },true);

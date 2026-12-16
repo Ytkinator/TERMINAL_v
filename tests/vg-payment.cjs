@@ -14,6 +14,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     const page=await browser.newPage({viewport:{width:1080,height:1920},hasTouch:true});
     const errors=[], starts=[],cancels=[];
     let provider='tinkoff', mode='qr', state, order, remaining=179;
+    let walletError=null, card='000AB123';
     const entry=data=>({data,stale:false,updated:Date.parse(date+'T12:00Z')/1000});
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
     const catalog_config={buttons:[{type:'skipass_topups',title:'Скипасс',
@@ -31,10 +32,11 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
           offers:[{id:7,kind:'kit',title:'Лыжи',prices:{0:[2500,3000]}}]}),
         catalog:entry({catalog_config,payment_mode:mode,payment_provider:provider,
           skipass_topup_section_enabled:true,day_types_calendar:[{date,type:'working'}]})}});
-      if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:'000AB123'}});
+      if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:card}});
       if(file==='/api/vg/checkout/start'){
         const data=req.postDataJSON();
         starts.push(data);
+        if(data.kind==='wallet' && walletError) return route.fulfill({json:walletError});
         order={mode,provider,amount:data.amount,reference:127,remaining};
         state=mode==='qr'?'ready':'fulfilled';
         return route.fulfill({json:{...order,state,...(mode==='qr'?{url}:{})}});
@@ -108,6 +110,33 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     assert.equal(await code.count(),0);
     assert.equal(starts.length,4);
     assert.equal(starts[3].mode,mode);
+    provider='tinkoff'; mode='qr'; remaining=179;
+    await page.setViewportSize({width:1080,height:1920});
+    await page.goto(base,{waitUntil:'networkidle'});
+    await tap('[data-action=storage]');
+    await tap('[data-value="1000"]');
+    for (const reason of ['card_expired',undefined]) {
+      walletError={state:'changed',reason};
+      await tap('[data-action=topup]');
+      await tap('[data-pass=pay]');
+      await page.getByText(reason?'Срок действия скипасса истёк':'Не удалось подтвердить пополнение').waitFor();
+      assert.equal(await code.count(),0);
+      assert.doesNotMatch(await page.innerText('dialog'),/000AB123|Условия заказа изменились/);
+      assert(await fits());
+      if(reason) await capture(page.locator('dialog'),'expired-card');
+      await tap('[data-checkout=storage]');
+      assert.equal(await page.locator('[data-value="1000"]').getAttribute('aria-pressed'),'true');
+    }
+    walletError=null;
+    card='E002000000000022';
+    await tap('[data-action=topup]');
+    await tap('[data-pass=pay]');
+    await code.waitFor();
+    assert.equal(starts.at(-1).card_number,card);
+    assert.equal(starts.at(-1).amount,1000);
+    assert.notEqual(starts.at(-1).request_id,starts.at(-2).request_id);
+    await tap('[data-checkout=cancel]');
+    await page.locator('#home').waitFor();
     assert.deepEqual(errors,[]);
     console.log('VG checkout passed: QR, TTL, submit once, claim, fulfillment, cancel, expiry, wallet, rent, POS.');
   } finally {await browser.close();}

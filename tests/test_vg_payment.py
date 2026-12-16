@@ -1,7 +1,9 @@
+import io
 import os
 import tempfile
 import threading
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -71,6 +73,21 @@ class PaymentTests(unittest.TestCase):
         for link in ['http://example.test', LINK.replace('.ski/', '.ski.example.test/'), LINK+'?x']:
             self.reply['url'] = link
             self.assertEqual(service.request('start', data)['state'], 'unavailable')
+        self.dc.assert_not_called()
+
+    def test_only_confirmed_wallet_expiry_is_forwarded_before_payment(self):
+        service = Checkout(SERVER)
+        data = dict(self.data, mode='qr', provider='tinkoff')
+        expired = b'{"state":"changed","reason":"card_expired","details":"private"}'
+        for body, expected in [(expired, {'state': 'changed', 'reason': 'card_expired'}),
+                               (b'{"state":"changed"}', {'state': 'changed'}),
+                               (b'{"reason":"card_expired"}', {'state': 'changed'}),
+                               (b'{"state":"changed","reason":"unexpected"}', {'state': 'changed'}),
+                               (b'bad json', {'state': 'changed'})]:
+            with patch('vg_sync.post', side_effect=urllib.error.HTTPError('test', 422, '', {}, io.BytesIO(body))):
+                self.assertEqual(service.request('start', data), expected)
+        with patch('vg_sync.post', side_effect=urllib.error.HTTPError('test', 422, '', {}, io.BytesIO(expired))):
+            self.assertEqual(service.request('start', dict(data, kind='skipass', tariff_id=26)), {'state': 'changed'})
         self.dc.assert_not_called()
 
     def test_browser_cannot_report_success_or_override_credentials(self):

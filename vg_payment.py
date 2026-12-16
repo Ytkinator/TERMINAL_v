@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import hmac
+import json
 import re
 import sqlite3
 import threading
@@ -90,6 +91,15 @@ class Checkout:
                     self.lock.release()
             return self.start(data)
         except urllib.error.HTTPError as error:
+            if error.code == 422 and action == 'start' and data.get('kind') == 'wallet':
+                # Pass only the documented refusal, never provider text or card data.
+                try:
+                    refusal = json.loads(error.read(4096))
+                except (OSError, ValueError):
+                    refusal = None
+                if (isinstance(refusal, dict) and refusal.get('state') == 'changed'
+                        and refusal.get('reason') == 'card_expired'):
+                    return {'state': 'changed', 'reason': 'card_expired'}
             return {'state': {409: 'conflict', 422: 'changed', 410: 'expired'}.get(error.code, 'unavailable')}
         except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error):
             return {'state': 'unavailable'}
