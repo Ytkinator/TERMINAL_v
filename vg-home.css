@@ -373,8 +373,8 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
 .orderReview .ruleChangeLine dd{font-size:1.04rem;overflow-wrap:anywhere}
 
 /* Cableway catalog and the public ticket page on the guest's own phone. */
-#cableTickets{min-height:100%;display:flex;flex-direction:column;gap:1.1rem}
-.cableHeading{display:flex;flex-direction:column;justify-content:center;gap:.44rem;min-height:15vh;padding:1.36rem;border-radius:1rem;
+#cableTickets{height:100%;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;gap:1rem}
+.cableHeading{display:flex;flex-direction:column;justify-content:center;gap:.44rem;min-height:12vh;padding:1rem 1.36rem;border-radius:1rem;
  background:linear-gradient(90deg,#eef6ff 3%,#eef6fff5 23%,#eef6ff00 68%),url('/images/vg/cableway-vg.webp') right 56%/cover}
 .cableHeading span{display:flex;align-items:center;gap:.48rem;color:var(--blue);font-size:1rem;font-weight:700}
 .cableHeading svg{color:var(--orange);transform:rotate(-12deg)}
@@ -385,25 +385,61 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
 #cablePrices section{border:2px solid var(--line);border-radius:1rem;padding:0 1.12rem}
 #cablePrices section+section{margin-top:.64rem}
 #cablePrices h2{padding-top:.9rem;font-size:1rem;color:#436283}
-.cableRow{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:1.14rem 0;font-size:1.14rem;line-height:1.25;overflow-wrap:anywhere}
+.cableRow{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:.85rem 0;font-size:1.07rem;line-height:1.25;overflow-wrap:anywhere}
 .cableRow+.cableRow{border-top:2px solid #e1ebf8}
-.cableRow b{font-size:1.27rem;letter-spacing:-.03em;white-space:nowrap;color:var(--blue)}
+.cableRow b{font-size:1.16rem;letter-spacing:-.03em;white-space:nowrap;color:var(--blue)}
 .cableRow p{margin-top:.34rem;display:flex;align-items:center;gap:.35rem;font-size:.88rem;color:#3e6089}
 .cableRow p svg{width:1.04em;height:1.04em}
 .cableRow .cableInfo{font-size:.84rem;font-weight:600;color:#5a6070}
-.cableBuy{margin-top:auto;display:flex;align-items:center;gap:1.1rem;border-radius:1rem;padding:1rem 1.3rem 1rem 1rem;background:var(--ice)}
-.cableBuy img{width:min(28vw,15.7vh);height:auto;image-rendering:pixelated;border-radius:.62rem}
-.cableBuy h2{font-size:1.28rem}
-.cableBuy h2+p{margin-top:.5rem;font-size:1rem}
-@media(min-aspect-ratio:3/4) and (max-aspect-ratio:5/4) {
- .cableRow{padding:.8rem 0}
- #cableTickets{gap:.82rem}
+.cableDate,.tripCount,.tripTotal,.tripMonth,.tripLines>div{display:flex;align-items:center;justify-content:space-between;gap:.55rem}
+.cableDate h2{margin-right:auto;font-size:1.13rem}
+.cableDate button,.tripDays button,.tripMonth button{border:2px solid var(--line);border-radius:.7rem;min-height:3.1rem;font-size:1rem;padding:.4rem .8rem}
+.cableDate button[aria-pressed=true],.tripDays button[aria-pressed=true]{background:var(--blue);color:white;border-color:var(--blue)}
+.cableDate svg{width:1.1em}
+.cableCatalog{min-height:0;display:flex;flex-direction:column}
+#cableTabs small{background:var(--orange);color:white;border-radius:1rem;min-width:1.6rem;line-height:1.6rem}
+#cablePrices,.tripLines{overflow:auto;scrollbar-width:thin;scrollbar-color:#b9d1ef transparent}
+.cableRow>div:first-child{flex:1}
+.tripCount{gap:.15rem}
+.tripCount strong{text-align:center;width:2.1rem;font-size:1.2rem}
+.tripCount button,.tripMonth button{background:var(--ice);color:var(--blue);border-radius:.8rem;width:3.12rem;height:3.12rem}
+.tripCount [data-trip=more]{background:var(--blue);color:white}
+.tripCount svg{width:1.3rem;stroke-width:2.5}
+.tripMonth{font-size:1.32rem;text-transform:capitalize;margin:1.5rem 0 1rem}
+.tripDays{display:grid;grid-template-columns:repeat(7,1fr);gap:.45rem;text-align:center}
+.tripDays b{font-size:.92rem;color:#436283}
+.tripDays button{padding:0;min-height:3.4rem}
+.tripDays button:disabled{border-color:transparent}
+.cableBuy{background:var(--ice);border-radius:1rem;padding:1rem 1.24rem;display:flex;flex-direction:column;gap:.7rem}
+.tripLines{max-height:13vh;font-size:.94rem}
+.tripLines:empty{display:none}
+.tripLines>div{padding:.2rem 0;overflow-wrap:anywhere}
+.tripLines b{white-space:nowrap}
+.tripTotal strong{font-size:1.85rem;line-height:1.15;letter-spacing:-.03em}
+.tripTotal p{color:#436283;font-weight:600}
+.tripTotal button{background:var(--orange);color:white;font-size:1.25rem;border-radius:.85rem;min-width:52%;min-height:3.55rem}
+.tripWarning,.cableRow p.tripWarning{color:#9e3a08;font-size:.92rem;font-weight:600}
+@media(max-aspect-ratio:2/3) {
+ .cableRow{padding:1.26rem 0;font-size:1.17rem}
+ .tripCount button{width:3.42rem;height:3.42rem}
+ #cableTickets{gap:1.35rem}
+}
+@media(min-aspect-ratio:3/4) {
+ #cableTickets{gap:.7rem}
+ .cableHeading{min-height:0;padding:.6rem 1.15rem}
+ .cableHeading span{display:none}
+ .cableRow{padding:.55rem 0}
+ .cableBuy{padding:.7rem 1rem}
+ #cableTabs{margin-bottom:.55rem}
 }
 @media(min-aspect-ratio:5/4) {
- #cableTickets{display:grid;grid-template: auto 1fr / 1fr 18rem;align-items:start;gap:1rem}
- .cableHeading{grid-column:1/-1;min-height:12vh;background-size:100% 100%,55% auto;background-color:var(--ice);background-repeat:no-repeat;background-image:linear-gradient(90deg,var(--ice) 45%,transparent 73%),url('/images/vg/cableway-vg.webp')}
+ #cableTickets{grid-template: auto auto minmax(0,1fr) / minmax(0,1fr) 19rem;gap:.8rem 1.3rem}
+ .cableHeading{grid-column:1/-1;min-height:10vh;background-size:100% 100%,55% auto;background-color:var(--ice);background-repeat:no-repeat;background-image:linear-gradient(90deg,var(--ice) 45%,transparent 73%),url('/images/vg/cableway-vg.webp')}
  .cableHeading h1{font-size:1.8rem}
- .cableBuy{flex-direction:column;text-align:center;padding:1rem;align-self:stretch;margin-top:0;justify-content:center}
- .cableBuy img{width:11rem}
- .cableRow{padding:.75rem 0;font-size:1.05rem}
+ .cableBuy{grid-row:2/4;grid-column:2;padding:1rem}
+ .cableBuy:before{content:'Ваш заказ';font-size:1.35rem;font-weight:700}
+ .tripTotal{margin-top:auto;display:block}
+ .tripLines{max-height:none}
+ .tripLines>div{flex-direction:column;align-items:start;gap:.2rem;padding:.5rem 0;border-top:1px solid var(--line)}
+ .tripTotal button{width:100%;margin-top:1rem}
 }

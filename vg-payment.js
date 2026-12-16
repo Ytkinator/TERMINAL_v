@@ -3,8 +3,9 @@
 const kioskPayment = (() => {
   let current;
   const providers = {tinkoff:'Т-Банк', yookassa:'ЮKassa'};
-  const titles = {skipass:'Тариф скипасса', wallet:'Пополнение локеров', rent:'Прокат оборудования'};
-  const done = {skipass:'Скипасс пополнен.',wallet:'Баланс для локеров пополнен.',rent:'Заказ на прокат оформлен.'};
+  const titles = {skipass:'Тариф скипасса', wallet:'Пополнение локеров', rent:'Прокат оборудования', tickets:'Канатная дорога'};
+  const done = {skipass:'Скипасс пополнен.',wallet:'Баланс для локеров пополнен.',rent:'Заказ на прокат оформлен.',
+    tickets:'Билеты готовы. Откройте их на телефоне на странице результата оплаты.'};
   const link = /^https:\/\/vg-admin\.eskimos\.ski\/api\/v1\/terminal-checkout#[1-9]\d{0,17}\.[a-f0-9]{64}$/;
   const homeButton = '<button class="passSecondary" data-action="home">На главную</button>';
 
@@ -23,6 +24,7 @@ const kioskPayment = (() => {
 
   function render(session, heading, body, button='') {
     modal(heading,'<div class="checkout"><div class="checkoutTotal"><span>'+titles[session.kind]+
+      (session.trip?'<small>'+esc(session.trip)+'</small>':'')+
       (session.ref?'<small>Заказ № '+session.ref+'</small>':'')+'</span><strong>'+rub(session.amount)+
       '</strong></div>'+body+button+'</div>', false);
   }
@@ -153,9 +155,10 @@ const kioskPayment = (() => {
     const data=snapshot.catalog?.data;
     const mode=data?.payment_mode, provider=data?.payment_provider??null;
     if (snapshot.catalog?.stale || !(mode==='qr' && Object.hasOwn(providers,provider) ||
-      mode==='acquiring' && provider===null && item.kind!=='rent')) return false;
+      mode==='acquiring' && provider===null && !['rent','tickets'].includes(item.kind))) return false;
     if (item.offer && (item.mode!==mode || item.provider!==provider)) return false;
     const session=current={id:item.request_id||crypto.randomUUID(),kind:item.kind,amount:item.amount,mode,provider,
+      trip:item.kind==='tickets'?dateText(item.visit_date)+' · Билетов — '+item.tickets.reduce((n,t)=>n+t.quantity,0):null,
       phase:'starting',deadline:Date.now()+300000,version:0,errors:0};
     activity();
     if (item.offer) notice(session,'Обновляем скипасс','loader','Проверяем данные карты…');

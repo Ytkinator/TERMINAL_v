@@ -65,6 +65,21 @@ class PaymentTests(unittest.TestCase):
         self.assertFalse(self.calls)
         self.dc.assert_not_called()
 
+    def test_cable_checkout_is_qr_only_and_checks_the_cart_before_forwarding(self):
+        service = self.bridge()
+        line = dict(tariff_id=1, quantity=2, unit_price=750, requires_visit_date=True, validity_days=0)
+        data = dict(kind='tickets', mode='qr', provider='tinkoff', request_id=str(uuid4()),
+                    amount=1500, visit_date='2026-12-20', tickets=[line])
+        self.reply.update(mode='qr', provider='tinkoff', url=LINK)
+        for change in (dict(mode='acquiring', provider=None), dict(amount=1), dict(visit_date='2026-02-31'),
+                       dict(tickets=[line, line], amount=3000), dict(tickets=[dict(line, quantity=True)], amount=750)):
+            self.assertEqual(service.request('start', dict(data, **change))['state'], 'unavailable')
+        self.assertEqual(service.request('preview', data)['state'], 'unavailable')
+        self.assertEqual(len(self.calls), 0)
+        self.assertEqual(service.request('start', data), self.reply)
+        self.assertEqual(len(self.calls), 1)
+        self.dc.assert_not_called()
+
     def test_qr_never_calls_bank_and_only_returns_the_expected_origin(self):
         service = self.bridge()
         data = dict(self.data, mode='qr', provider='tinkoff')

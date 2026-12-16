@@ -20,8 +20,8 @@ class LocalCatalog(unittest.TestCase):
     def test_widget_ticket_sections_are_isolated_and_survive_restart(self, read):
         service = {'code': 'tickets', 'enabled': True, 'payment_types': {'online': True}}
         services = {'services': [service]}
-        row = {'title': 'Туда', 'price': 850, 'requires_visit_date': True, 'private': 'ignore'}
-        group = {'title': '', 'items': [row, {'title': 'Парк', 'price': 1000, 'informational': True,
+        row = {'id': 42, 'title': 'Туда', 'price': 850, 'requires_visit_date': True, 'private': 'ignore'}
+        group = {'title': '', 'items': [row, {'id': 21, 'title': 'Парк', 'price': 1000, 'informational': True,
                                             'information_text': '<b>Только в кассе</b>'}]}
         section = {'title': 'Взрослый', 'categories': [group, {'items': []}]}
         catalog = {'layout_version': 2, 'sections': [section, {'title': 'Детский', 'categories': []}]}
@@ -36,6 +36,7 @@ class LocalCatalog(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         first, second = groups[0]['items']
         self.assertTrue(first['requires_visit_date'])
+        self.assertEqual(first['tariff_id'], 42)
         self.assertEqual(first['price'], 850)
         self.assertNotIn('private', first)
         self.assertEqual(second['information_text'], 'Только в кассе')

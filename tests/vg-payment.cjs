@@ -19,6 +19,10 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
     const catalog_config={buttons:[{type:'skipass_topups',title:'Скипасс',
       sections:[{title:'Будни',groups:[{title:'Для взрослых',items:[tariff]}]}]}]};
+    const sections=['Взрослый','Детский'].map((title,i)=>({title,groups:[{items:[{
+      title:'В одну сторону',id:String(i+1),tariff_id:i+1,price:i?600:800,requires_visit_date:!i,validity_days:i?7:0
+    }]}]}));
+    catalog_config.buttons.push({type:'tickets',sections});
     page.on('pageerror', e=>errors.push(e.message));
     page.setDefaultTimeout(7000);
     await page.route('**/*',async route=>{
@@ -30,7 +34,8 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         rates:entry(require('../vg-rates.json')),limits:entry({enabled:true,bounds:[500,1500,100],presets:[500,1000,1500]}),
         rent:entry({enabled:true,dates:[date],minutes:[60,90],
           offers:[{id:7,kind:'kit',title:'Лыжи',prices:{0:[2500,3000]}}]}),
-        catalog:entry({catalog_config,payment_mode:mode,payment_provider:provider,
+        tickets:entry({online:true,sections}),
+        catalog:entry({catalog_config,ticket_section_enabled:true,payment_mode:mode,payment_provider:provider,
           skipass_topup_section_enabled:true,day_types_calendar:[{date,type:'working'}]})}});
       if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:card,...(renew?{scan_id:'test'}:{})}});
       if(file==='/api/vg/checkout/preview') return route.fulfill({json:{state:change?'rule_change':'renewal',target_rule:'skipass 26\\27',extend:change==='extend',until:'2027-12-15',offer:'test-offer'}});
@@ -61,6 +66,34 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     const fits=()=>page.locator('dialog').evaluate(el=>el.scrollHeight<=el.clientHeight+1 && el.scrollWidth<=el.clientWidth+1);
     const code=page.locator('.checkoutQR img');
     await page.clock.install({time:new Date(date+'T12:00:00Z')});
+    await page.goto(base,{waitUntil:'networkidle'});
+    await tap('[data-action=tickets]');
+    assert(await page.isDisabled('[data-trip=pay]'));
+    await tap('[data-trip=tomorrow]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=tab][data-index="1"]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=calendar]');
+    assert(await page.isDisabled('[data-date="2026-12-14"]'));
+    await tap('[data-date="2026-12-22"]');
+    assert(await page.isDisabled('[data-trip=pay]'));
+    await tap('[data-trip=calendar]');
+    await tap('[data-date="2026-12-17"]');
+    assert.equal(starts.length,0);
+    await page.locator('[data-trip=pay]').evaluate(b=>{b.click(); b.click();});
+    await code.waitFor();
+    assert.equal(starts.length,1);
+    assert.deepEqual(starts[0],{kind:'tickets',mode,provider,visit_date:'2026-12-17',amount:2200,request_id:starts[0].request_id,
+      tickets:[{tariff_id:1,quantity:2,unit_price:800,requires_visit_date:true,validity_days:0},
+               {tariff_id:2,quantity:1,unit_price:600,requires_visit_date:false,validity_days:7}]});
+    assert(await fits());
+    await capture(page,'cable-qr');
+    await tap('[data-checkout=cancel]');
+    await page.locator('#home').waitFor();
+    await tap('[data-action=tickets]');
+    assert(await page.isDisabled('[data-trip=pay]'));
+    starts.length=cancels.length=0;
     await start();
     await code.waitFor();
     assert.equal(starts.length,1);

@@ -108,10 +108,14 @@ def tickets():
                 title = label(item['title'])
                 info = item.get('informational', False)
                 dated = item.get('requires_visit_date', False)
+                days = item.get('validity_days', 0)
+                ident = item['id']
                 if (type(price) is not int or price < 0 or not title or
+                        type(ident) is not int or ident <= 0 or type(days) is not int or not 0 <= days <= 3650 or (dated and days) or
                         type(info) is not bool or type(dated) is not bool):
                     raise ValueError('Invalid cableway tariff')
                 items.append({'title': title, 'price': price, 'description': label(item.get('description')),
+                              'tariff_id': ident, 'validity_days': days,
                               'requires_visit_date': dated, 'informational': info,
                               'information_text': label(item.get('information_text')) if info else ''})
             if items:

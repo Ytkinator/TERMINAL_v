@@ -181,7 +181,7 @@ class Snapshot:
                 continue
 
     def path(self, key):
-        version = 2 if key == 'resort' else 1
+        version = 2 if key in ('resort', 'tickets') else 1
         return self.directory / f'vg-v{version}-{self.scope}-{key}.json'
 
     def refresh(self, key):

@@ -1,5 +1,6 @@
 """Private payment bridge for the VG browser. No bank credentials or outcomes from JS."""
 from contextlib import closing
+from datetime import date
 import hashlib
 import hmac
 import json
@@ -15,7 +16,26 @@ import vg_sync
 QR = re.compile(r'https://vg-admin\.eskimos\.ski/api/v1/terminal-checkout#[1-9][0-9]{0,17}\.[a-f0-9]{64}')
 STATES = {'ready', 'pending', 'processing', 'review', 'fulfilled', 'cancelled', 'failed', 'expired'}
 FIELDS = {'skipass': {'card_number', 'tariff_id'}, 'wallet': {'card_number'},
+          'tickets': {'visit_date', 'tickets'},
           'rent': {'pickup_date', 'duration_minutes', 'selection'}}
+
+
+def valid_tickets(data):
+    rows = data['tickets']
+    if (data['mode'] != 'qr' or date.fromisoformat(data['visit_date']).isoformat() != data['visit_date']
+            or not isinstance(rows, list) or not 1 <= len(rows) <= 50):
+        return False
+    seen = set()
+    total = 0
+    for row in rows:
+        if (not isinstance(row, dict) or set(row) != {'tariff_id', 'quantity', 'unit_price', 'requires_visit_date', 'validity_days'}
+                or any(type(row[k]) is not int for k in ('tariff_id', 'quantity', 'unit_price', 'validity_days'))
+                or type(row['requires_visit_date']) is not bool or not 1 <= row['quantity'] <= 50
+                or row['unit_price'] < 1 or row['validity_days'] < 0 or row['tariff_id'] <= 0 or row['tariff_id'] in seen):
+            return False
+        seen.add(row['tariff_id'])
+        total += row['unit_price'] * row['quantity']
+    return total == data['amount'] <= 10000000
 
 
 def profile(view, checkout):
@@ -118,6 +138,8 @@ class Checkout:
             if (action not in ('start', 'preview') or not self.permitted(data['mode'], data.get('provider')) or
                     type(data['amount']) is not int or data['amount'] <= 0 or
                     set(data) - {'request_id', 'kind', 'mode', 'provider', 'amount'} != FIELDS[data['kind']]):
+                raise ValueError()
+            if data['kind'] == 'tickets' and (action != 'start' or offer is not None or not valid_tickets(data)):
                 raise ValueError()
             if action == 'preview':
                 return self.preview(data, scan)

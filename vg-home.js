@@ -24,7 +24,7 @@ let selected = 0, limits;
 
 function tick() {
   const now = new Date();
-  if (viewedDate && viewedDate !== today() && ['pass','rent'].includes(screenName)) openView('home');
+  if (viewedDate && viewedDate !== today() && (['pass','rent'].includes(screenName) || (screenName==='tickets' && !kioskPayment.busy()))) openView('home');
   $('#date').textContent = day.format(now);
   $('#clock time').textContent = time.format(now);
 }
@@ -56,7 +56,7 @@ async function syncLocal() {
   const ticketsOff = snapshot.catalog?.data.ticket_section_enabled === false ||
     snapshot.tickets?.data.sections.length === 0;
   $('.cards [data-action="tickets"]').hidden = ticketsOff;
-  if (screenName === 'tickets') {
+  if (screenName === 'tickets' && !kioskPayment.busy()) {
     if (ticketsOff) openView('home');
     else refreshTickets();
   }
@@ -247,71 +247,159 @@ function mapView() {
   paint();
 }
 
-function ticketRow(item, section) {
-  const prefix = '['+section+'] ';
-  const raw = item.title.startsWith(prefix) ? item.title.slice(prefix.length) : item.title;
-  const name = raw.replace(/туда\s*[-–—]\s*обратно/iu, (_,index)=>index ? 'туда и обратно' : 'Туда и обратно');
-  const info = item.informational ? item.information_text || 'Онлайн-продажа пока недоступна' : '';
-  return '<div class="cableRow"><div><strong>'+esc(name)+'</strong>'+
-    (item.description ? '<p>'+esc(item.description)+'</p>' : '')+
-    (info ? '<p class="cableInfo">'+icon('info')+esc(info)+'</p>' :
-      item.requires_visit_date ? '<p>'+icon('calendar-days')+'С выбором даты</p>' : '')+
-    '</div><b>'+rub(item.price)+'</b></div>';
-}
+let trip;
+const cableDay = offset => new Date(Date.parse(today()+'T12:00:00Z')+offset*86400000).toISOString().slice(0,10);
+const cableName = (item, section) => item.title.replace('['+section+'] ', '')
+  .replace(/туда\s*[-–—]\s*обратно/iu, (_,index)=>index ? 'туда и обратно' : 'Туда и обратно');
+const cableItems = section => section.groups.flatMap(group=>group.items);
 
 function refreshTickets() {
-  const entry = snapshot.tickets;
+  if (kioskPayment.busy()) return;
+  const entry = snapshot.tickets, device = snapshot.catalog;
   const sections = entry?.data.sections;
-  const current = $('#cableTickets');
-  const ready = snapshot.catalog?.data.ticket_section_enabled === true && sections?.length;
-  const version = [ready,entry?.updated,entry?.stale].join('/');
-  if (current?.dataset.version === version) return;
-  const previous = $('#cableTabs [aria-pressed=true]')?.textContent;
   $('#status').textContent = '';
-  showStatus(['tickets']);
-  if (!ready) {
-    inside.innerHTML = title('Канатная дорога')+
-      '<div class="pane"><h2>Тарифы пока недоступны</h2><p>Раздел обновится автоматически, когда появится связь с курортом.</p>'+
-      '<button class="primary" data-action="home">На главную</button></div>';
+  showStatus(['catalog','tickets']);
+  if (!device?.data.ticket_section_enabled || !sections?.length) {
+    trip = null;
+    inside.innerHTML = title('Канатная дорога')+'<div class="pane"><h2>Обновляем каталог</h2><p>Билеты появятся после синхронизации.</p></div>';
     return;
   }
+  const allowed = new Map(device.data.catalog_config.buttons.filter(b=>b.type==='tickets')
+    .flatMap(b=>b.sections.flatMap(cableItems)).map(item=>[Number(item.id),item.price]));
+  const online = entry.data.online && ![device,entry].some(e=>e.stale || Date.now()-e.updated*1000>900000)
+    && device.data.payment_mode==='qr' && ['tinkoff','yookassa'].includes(device.data.payment_provider);
+  const version = JSON.stringify([sections,[...allowed],online]);
+  if (trip?.version===version) return;
+  const previous = trip?.sections[trip.tab].title;
+  const changed = trip?.counts.size && JSON.stringify([sections,[...allowed]])!==trip.terms;
+  const counts = changed ? new Map() : trip?.counts || new Map();
+  if (changed && dialog.open) dialog.close();
+  const sale = sections.flatMap(cableItems).filter(i=>!i.informational && i.price && allowed.get(i.tariff_id)===i.price);
+  const last = sale.length && sale.every(i=>i.validity_days)
+    ? cableDay(Math.max(...sale.map(i=>i.validity_days))-1) : '2037-12-31';
+  trip = {version,sections,allowed,online,counts,last,terms:JSON.stringify([sections,[...allowed]]),
+    day:trip && trip.day<=last ? trip.day : today(), tab:Math.max(0,sections.findIndex(s=>s.title===previous)),changed};
   inside.innerHTML = '<div id="cableTickets"><div class="cableHeading"><span>'+icon('ticket')+'Билеты</span>'+
-    '<h1>Канатная дорога</h1></div><div class="cableCatalog">'+
+    '<h1>Канатная дорога</h1></div><div class="cableDate"><h2>Дата поездки</h2>'+
+    '<button data-trip="today">Сегодня</button><button data-trip="tomorrow">Завтра</button>'+
+    '<button data-trip="calendar"></button></div><div class="cableCatalog">'+
     '<div id="cableTabs" role="group" aria-label="Категории билетов">'+
-    sections.map(s=>'<button>'+esc(s.title)+'</button>').join('')+
-    '</div><div id="cablePrices" aria-live="polite"></div></div><div class="cableBuy"></div></div>';
-  $('#cableTickets').dataset.version = version;
-  const tabs = [...document.querySelectorAll('#cableTabs button')];
-  const buy = $('.cableBuy');
-  function choose(index) {
-    tabs.forEach((tab,i) => tab.setAttribute('aria-pressed',String(i===index)));
-    const section = sections[index];
-    $('#cablePrices').innerHTML = section.groups.map(group =>
-      '<section>'+(group.title ? '<h2>'+esc(group.title)+'</h2>' : '')+
-      group.items.map(item=>ticketRow(item,section.title)).join('')+'</section>').join('');
-    if (entry.data.online && section.groups.some(group=>group.items.some(item=>!item.informational))) {
-      // The public page handles dates, quantities and payment. Never encode a URL from a tariff.
-      if (!buy.querySelector('img')) {
-        const code = qrcode(0,'M');
-        code.addData('https://vg.eskimos.ski/app/tickets?button=tickets');
-        code.make();
-        buy.innerHTML = '<img alt="QR-код для перехода к билетам" src="'+code.createDataURL(10,40)+'">'+
-          '<div><h2>Купить билеты на телефоне</h2><p>Наведите камеру на QR-код. Выберите билеты и оплатите их на сайте курорта.</p></div>';
-      }
-    } else {
-      buy.innerHTML = '<p>Онлайн-продажа этих билетов пока недоступна. Обратитесь в кассу курорта.</p>';
-    }
-    lucide.createIcons();
-  }
-  tabs.forEach((tab,i) => { tab.onclick = () => choose(i); });
-  choose(Math.max(0,sections.findIndex(s=>s.title===previous)));
+    sections.map((s,i)=>'<button data-trip="tab" data-index="'+i+'">'+esc(s.title)+'</button>').join('')+
+    '</div><div id="cablePrices"></div></div><div class="cableBuy" aria-live="polite"></div></div>';
+  renderTrip();
 }
+
+function ticketRow(item, section) {
+  const name = cableName(item, section);
+  const qty = trip.counts.get(item.tariff_id) || 0;
+  const info = item.informational ? item.information_text || 'Только в кассе' :
+    (!item.price || trip.allowed.get(item.tariff_id)!==item.price ? 'Недоступно на терминале' : '');
+  const validity = item.requires_visit_date ? 'На выбранную дату' :
+    item.validity_days ? item.validity_days+' дн. со дня оплаты' : 'Без привязки к дате';
+  const late = item.validity_days && trip.day>=cableDay(item.validity_days);
+  return '<div class="cableRow" data-ticket="'+item.tariff_id+'"><div><strong>'+esc(name)+'</strong>'+
+    (item.description ? '<p>'+esc(item.description)+'</p>' : '')+
+    (info ? '<p class="cableInfo">'+icon('info')+esc(info)+'</p>' :
+      '<p>'+validity+'</p>'+(late?'<p class="tripWarning">Выберите более раннюю дату</p>':''))+
+    '</div><b>'+rub(item.price)+'</b>'+(info?'':'<div class="tripCount">'+
+    '<button data-trip="less" aria-label="Убрать билет" '+(!qty?'disabled':'')+'>'+icon('minus')+'</button>'+
+    '<strong>'+qty+'</strong><button data-trip="more" aria-label="Добавить билет" '+(qty>=50||late?'disabled':'')+'>'+icon('plus')+'</button></div>')+'</div>';
+}
+
+function renderTrip() {
+  const {sections,tab,day,counts,online} = trip;
+  const section = sections[tab], tomorrow = cableDay(1);
+  for (const [action,value] of [['today',today()],['tomorrow',tomorrow]]) {
+    const button = $('[data-trip="'+action+'"]');
+    button.disabled = value>trip.last;
+    button.setAttribute('aria-pressed',String(day===value));
+  }
+  const calendar = $('[data-trip="calendar"]');
+  calendar.setAttribute('aria-pressed',String(day!==today() && day!==tomorrow));
+  calendar.innerHTML = icon('calendar-days')+dateText(day)+(day.slice(0,4)!==today().slice(0,4)?' '+day.slice(0,4):'')+icon('chevron-down');
+  document.querySelectorAll('#cableTabs button').forEach((button,i)=>{
+    const qty = cableItems(sections[i]).reduce((sum,item)=>sum+(counts.get(item.tariff_id)||0),0);
+    button.setAttribute('aria-pressed',String(i===tab));
+    button.innerHTML = esc(sections[i].title)+(qty?'<small>'+qty+'</small>':'');
+  });
+  $('#cablePrices').innerHTML = section.groups.map(group =>
+    '<section>'+(group.title ? '<h2>'+esc(group.title)+'</h2>' : '')+
+    group.items.map(item=>ticketRow(item,section.title)).join('')+'</section>').join('');
+  const tickets = [], lines = [], seen = new Set();
+  let amount = 0, count = 0, late = false;
+  for (const s of sections) for (const item of cableItems(s)) {
+    const {tariff_id,requires_visit_date,validity_days,price} = item;
+    const quantity = counts.get(tariff_id);
+    if (!quantity || seen.has(tariff_id)) continue;
+    seen.add(tariff_id);
+    if (validity_days && day>=cableDay(validity_days)) late = true;
+    amount += price*quantity;
+    count += quantity;
+    tickets.push({tariff_id,quantity,unit_price:price,requires_visit_date,validity_days});
+    lines.push('<div><span>'+esc(s.title+' · '+cableName(item,s.title))+'</span><b>'+quantity+' × '+rub(price)+'</b></div>');
+  }
+  const warning = !online ? 'Оплата по QR-коду временно недоступна' :
+    trip.changed ? 'Тарифы обновились. Выберите билеты заново.' :
+    late ? 'Срок действия билетов закончится до поездки. Измените дату.' :
+    amount>10000000 || tickets.length>50 ? 'Уменьшите количество билетов' : '';
+  trip.order = !warning && count ? {kind:'tickets',visit_date:day,amount,tickets} : null;
+  $('.cableBuy').innerHTML = '<div class="tripLines">'+lines.join('')+'</div>'+
+    (warning?'<p class="tripWarning">'+warning+'</p>':'')+
+    '<div class="tripTotal"><div><p>Билетов — '+count+'</p><strong>'+rub(amount)+'</strong></div>'+
+    '<button data-trip="pay" '+(trip.order?'':'disabled')+'>'+icon('qr-code')+'Оплатить</button></div>';
+  lucide.createIcons();
+}
+
+function tripCalendar(month) {
+  const first = new Date(month+'-01T12:00:00Z');
+  const shift = n => new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+n,1)).toISOString().slice(0,7);
+  const count = new Date(Date.UTC(first.getUTCFullYear(),first.getUTCMonth()+1,0)).getUTCDate();
+  const nav = (n,label,disabled) => '<button data-trip="month" data-month="'+shift(n)+'" '+(disabled?'disabled':'')+' aria-label="'+
+    label+'">'+icon(n<0?'chevron-left':'chevron-right')+'</button>';
+  modal('Дата поездки','<div class="tripMonth">'+nav(-1,'Предыдущий месяц',month<=today().slice(0,7))+
+    '<strong>'+clock({month:'long',year:'numeric'}).format(first)+'</strong>'+nav(1,'Следующий месяц',month>=trip.last.slice(0,7))+
+    '</div><div class="tripDays">'+['Пн','Вт','Ср','Чт','Пт','Сб','Вс'].map(d=>'<b>'+d+'</b>').join('')+
+    Array.from({length:count},(_,i)=>{
+      const date=month+'-'+String(i+1).padStart(2,'0');
+      return '<button data-trip="day" data-date="'+date+'" aria-pressed="'+(date===trip.day)+'" '+
+        (date<today()||date>trip.last?'disabled':'')+(!i?' style="grid-column:'+((first.getUTCDay()+6)%7+1)+'"':'')+'>'+(i+1)+'</button>';
+    }).join('')+'</div>');
+}
+
+document.addEventListener('click',event=>{
+  const button = event.target.closest('button[data-trip]');
+  if (!button || button.disabled || !trip || kioskPayment.busy()) return;
+  const {trip:action,index,month,date} = button.dataset;
+  if (action==='calendar' || action==='month') return tripCalendar(month || trip.day.slice(0,7));
+  if (action==='pay') {
+    refreshTickets();
+    if (trip?.order && !kioskPayment.start(trip.order)) {
+      modal('Оплата недоступна','<p>Попробуйте ещё раз позже.</p>');
+    }
+    return;
+  }
+  if (action==='tab') {
+    trip.tab = Number(index);
+    $('#cablePrices').scrollTop = 0;
+  } else if (action==='more' || action==='less') {
+    const id = Number(button.closest('[data-ticket]').dataset.ticket);
+    const qty = (trip.counts.get(id)||0)+(action==='more'?1:-1);
+    if (qty) trip.counts.set(id,qty);
+    else trip.counts.delete(id);
+    trip.changed = false;
+  } else {
+    if (action==='day') dialog.close();
+    trip.day = date || cableDay(action==='today'?0:1);
+  }
+  renderTrip();
+});
 
 const needed = {pass:['catalog'],rent:['catalog','rent'],storage:['rates','limits'],rates:['rates']};
 function openView(name, amount) {
   kioskPayment.leave();
   skipass.leave();
   rental.leave();
+  trip = null;
   waitingView = null;
   viewedDate = today();
   screenName = name;

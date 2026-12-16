@@ -19,7 +19,7 @@ const base = 'http://localhost:19998';
     const entry=data=>({data,updated:Date.parse('2026-12-15T12:00:00Z')/1000 + (++serial)/100,stale:offline});
     const fakeItem = {id:'1',name:'Тест', price:125, day_type:'weekday', age:'adult'};
     const catalog_config = {buttons:['tickets','skipass_topups'].map(type => ({type, sections:[
-      {groups:[{items:[fakeItem, {...fakeItem,age:'child',price:100}]}]}
+      {groups:[{items:type==='tickets'?[0,1,2].map(n=>({id:String(n+1),price:800+n})):[fakeItem, {...fakeItem,age:'child',price:100}]}]}
     ]}))};
     page.on('pageerror', e => errors.push(e.message));
     page.setDefaultTimeout(4500);
@@ -42,7 +42,7 @@ const base = 'http://localhost:19998';
           rates:entry(staticRates),resort:entry(resort),
           catalog:entry({catalog_config,ticket_section_enabled:ticketsEnabled,day_types_calendar:[{date,type:'working'},{date:weekend,type:'weekend'}]}),
           tickets:entry({online:ticketsOnline,sections:['Взрослый','Детский','Премиум'].map((title,i)=>({
-            title,groups:[{title:'',items:[{title:'['+title+'] Проезд',price:800+i,requires_visit_date:i!==1},
+            title,groups:[{title:'',items:[{tariff_id:i+1,title:'['+title+'] Проезд',price:800+i,requires_visit_date:i!==1},
               {title:'Парк <img>',price:900,informational:true,information_text:'Только в кассе'}]}]
           }))}),
           rent:entry({enabled:true,dates:[date,weekend],minutes:[60,90],
@@ -76,13 +76,13 @@ const base = 'http://localhost:19998';
       if (name==='pass') assert.match(await page.innerText('.passGroups'),/125/);
       if (name==='tickets') {
         assert.deepEqual(await page.locator('#cableTabs button').allTextContents(),['Взрослый','Детский','Премиум']);
-        await page.locator('.cableBuy img').evaluate(image=>image.decode());
+        assert(await page.isDisabled('[data-trip=pay]'));
         for (let i=0;i<3;i++) {
           await page.locator('#cableTabs button').nth(i).tap();
           assert.match(await page.innerText('#cablePrices'),new RegExp(800+i+'\\s*₽'));
           assert.equal(await page.locator('#cablePrices img').count(),0);
           assert.match(await page.innerText('#cablePrices'),/Только в кассе/);
-          assert.equal((await page.innerText('#cablePrices')).includes('С выбором даты'),i!==1);
+          assert.equal((await page.innerText('#cablePrices')).includes('На выбранную дату'),i!==1);
         }
       }
       if (name==='storage') {
@@ -232,7 +232,7 @@ const base = 'http://localhost:19998';
     await page.locator('#cableTabs button').nth(1).tap();
     ticketsOnline=false;
     await page.clock.fastForward(16000);
-    await page.locator('.cableBuy img').waitFor({state:'detached'});
+    assert(await page.isDisabled('[data-trip=pay]'));
     assert.equal(await page.innerText('#cableTabs [aria-pressed=true]'),'Детский');
     ticketsEnabled=false;
     await page.clock.fastForward(16000);
