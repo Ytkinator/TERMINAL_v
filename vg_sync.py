@@ -18,7 +18,7 @@ import vg_public
 
 RENT = 'https://stkvg.ru/api/v1/widget/catalog/rent'
 QUOTE = 'https://stkvg.ru/api/v1/widget/quote'
-INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 90}
+INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 90, 'tickets': 120}
 
 
 def post(url, payload, headers=None):
@@ -167,7 +167,8 @@ class Snapshot:
         self.entries = {}
         self.failed = set()
         self.loaders = {'catalog': lambda: load_catalog(server), 'rates': vg_public.rates,
-                        'limits': vg_public.limits, 'rent': load_rent, 'resort': lambda: load_resort(server)}
+                        'limits': vg_public.limits, 'rent': load_rent, 'resort': lambda: load_resort(server),
+                        'tickets': vg_public.tickets}
         for key in INTERVALS:
             try:
                 entry = json.loads(self.path(key).read_bytes())

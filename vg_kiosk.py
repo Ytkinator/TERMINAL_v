@@ -69,8 +69,9 @@ def catalog_page():
     """Deliver one complete local startup document, including script dependencies in order."""
     html = (ROOT / 'vg-home.html').read_bytes()
     # Edge can keep a failed image request for the entire kiosk session.
-    # Deliver the four menu photos with the document, even on a cold start.
-    for name in ('centenary-skipass.webp', 'centenary-lockers.webp', 'centenary-rent.webp', 'tariffs.webp'):
+    # Deliver the menu photos with the document, even on a cold start.
+    for name in ('centenary-skipass.webp', 'centenary-lockers.webp', 'centenary-rent.webp',
+                 'cableway-vg.webp', 'tariffs.webp'):
         path = 'images/vg/' + name
         try:
             image = (ROOT / path).read_bytes()

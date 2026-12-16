@@ -72,7 +72,7 @@ class KioskTests(unittest.TestCase):
         self.assertEqual(status, 200)
         cards = dict(re.findall(rb'<button data-action="(\w+)"><img src="data:image/webp;base64,([^"]+)"', html))
         expected = {b'pass': 'centenary-skipass', b'storage': 'centenary-lockers',
-                    b'rent': 'centenary-rent', b'rates': 'tariffs'}
+                    b'rent': 'centenary-rent', b'tickets': 'cableway-vg', b'rates': 'tariffs'}
         self.assertEqual(cards.keys(), expected.keys())
         for action, name in expected.items():
             path = f'images/vg/{name}.webp'

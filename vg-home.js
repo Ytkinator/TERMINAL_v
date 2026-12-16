@@ -53,6 +53,13 @@ async function syncLocal() {
   const update = await get('/api/vg/snapshot', {signal:AbortSignal.timeout(3000)});
   if (!update.unavailable) snapshot = update;
   else for (const item of Object.values(snapshot)) item.stale = true;
+  const ticketsOff = snapshot.catalog?.data.ticket_section_enabled === false ||
+    snapshot.tickets?.data.sections.length === 0;
+  $('.cards [data-action="tickets"]').hidden = ticketsOff;
+  if (screenName === 'tickets') {
+    if (ticketsOff) openView('home');
+    else refreshTickets();
+  }
   if (waitingView && !dialog.open) openView(waitingView);
   if (screenName === 'map') refreshMapStatus();
   const ready = ['rates','catalog','limits','rent'].every(key => snapshot[key]);
@@ -240,6 +247,66 @@ function mapView() {
   paint();
 }
 
+function ticketRow(item, section) {
+  const prefix = '['+section+'] ';
+  const raw = item.title.startsWith(prefix) ? item.title.slice(prefix.length) : item.title;
+  const name = raw.replace(/туда\s*[-–—]\s*обратно/iu, (_,index)=>index ? 'туда и обратно' : 'Туда и обратно');
+  const info = item.informational ? item.information_text || 'Онлайн-продажа пока недоступна' : '';
+  return '<div class="cableRow"><div><strong>'+esc(name)+'</strong>'+
+    (item.description ? '<p>'+esc(item.description)+'</p>' : '')+
+    (info ? '<p class="cableInfo">'+icon('info')+esc(info)+'</p>' :
+      item.requires_visit_date ? '<p>'+icon('calendar-days')+'С выбором даты</p>' : '')+
+    '</div><b>'+rub(item.price)+'</b></div>';
+}
+
+function refreshTickets() {
+  const entry = snapshot.tickets;
+  const sections = entry?.data.sections;
+  const current = $('#cableTickets');
+  const ready = snapshot.catalog?.data.ticket_section_enabled === true && sections?.length;
+  const version = [ready,entry?.updated,entry?.stale].join('/');
+  if (current?.dataset.version === version) return;
+  const previous = $('#cableTabs [aria-pressed=true]')?.textContent;
+  $('#status').textContent = '';
+  showStatus(['tickets']);
+  if (!ready) {
+    inside.innerHTML = title('Канатная дорога')+
+      '<div class="pane"><h2>Тарифы пока недоступны</h2><p>Раздел обновится автоматически, когда появится связь с курортом.</p>'+
+      '<button class="primary" data-action="home">На главную</button></div>';
+    return;
+  }
+  inside.innerHTML = '<div id="cableTickets"><div class="cableHeading"><span>'+icon('ticket')+'Билеты</span>'+
+    '<h1>Канатная дорога</h1></div><div class="cableCatalog">'+
+    '<div id="cableTabs" role="group" aria-label="Категории билетов">'+
+    sections.map(s=>'<button>'+esc(s.title)+'</button>').join('')+
+    '</div><div id="cablePrices" aria-live="polite"></div></div><div class="cableBuy"></div></div>';
+  $('#cableTickets').dataset.version = version;
+  const tabs = [...document.querySelectorAll('#cableTabs button')];
+  const buy = $('.cableBuy');
+  function choose(index) {
+    tabs.forEach((tab,i) => tab.setAttribute('aria-pressed',String(i===index)));
+    const section = sections[index];
+    $('#cablePrices').innerHTML = section.groups.map(group =>
+      '<section>'+(group.title ? '<h2>'+esc(group.title)+'</h2>' : '')+
+      group.items.map(item=>ticketRow(item,section.title)).join('')+'</section>').join('');
+    if (entry.data.online && section.groups.some(group=>group.items.some(item=>!item.informational))) {
+      // The public page handles dates, quantities and payment. Never encode a URL from a tariff.
+      if (!buy.querySelector('img')) {
+        const code = qrcode(0,'M');
+        code.addData('https://vg.eskimos.ski/app/tickets?button=tickets');
+        code.make();
+        buy.innerHTML = '<img alt="QR-код для перехода к билетам" src="'+code.createDataURL(10,40)+'">'+
+          '<div><h2>Купить билеты на телефоне</h2><p>Наведите камеру на QR-код. Выберите билеты и оплатите их на сайте курорта.</p></div>';
+      }
+    } else {
+      buy.innerHTML = '<p>Онлайн-продажа этих билетов пока недоступна. Обратитесь в кассу курорта.</p>';
+    }
+    lucide.createIcons();
+  }
+  tabs.forEach((tab,i) => { tab.onclick = () => choose(i); });
+  choose(Math.max(0,sections.findIndex(s=>s.title===previous)));
+}
+
 const needed = {pass:['catalog'],rent:['catalog','rent'],storage:['rates','limits'],rates:['rates']};
 function openView(name, amount) {
   kioskPayment.leave();
@@ -266,6 +333,8 @@ function openView(name, amount) {
   showStatus(needed[name] || []);
   if (name === 'map') {
     mapView();
+  } else if (name === 'tickets') {
+    refreshTickets();
   } else if (needed[name].some(k=>!snapshot[k])) {
     waitingView = name;
     if (name==='rates' && savedRates?.tables) {

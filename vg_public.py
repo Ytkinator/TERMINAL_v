@@ -11,6 +11,8 @@ import urllib.request
 WEATHER = 'https://stkvg.ru/api/v1/widget/weather'
 SCHOOL = 'https://vg.eskimos.ski/api/v1/school'
 PASSES = 'https://stkvg.ru/api/v1/widget/catalog/skipass_topups'
+SERVICES = 'https://vg.eskimos.ski/api/v1/widget/services'
+TICKETS = 'https://vg.eskimos.ski/api/v1/widget/catalog/tickets'
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -76,6 +78,48 @@ def resort(plan):
         return result
 
     return {'enabled': True, 'source': 'crm', 'trails': items('trails'), 'lifts': items('lifts')}
+
+
+def tickets():
+    """Same independent button, section order and nested groups as the VG ticket page."""
+    services = read(SERVICES)['services']
+    if not isinstance(services, list):
+        raise ValueError('Invalid widget services')
+    service = next((s for s in services if s['code'] == 'tickets'), None)
+    if not service or service['enabled'] is not True:
+        return {'sections': [], 'online': False}
+    # Never substitute the general catalog (it includes unrelated attractions).
+    catalog = read(TICKETS)['button_catalogs']['tickets']
+    if catalog['layout_version'] != 2 or not isinstance(catalog['sections'], list):
+        raise ValueError('Invalid ticket catalog')
+
+    def label(value):
+        if value is not None and not isinstance(value, str):
+            raise ValueError('Invalid ticket text')
+        return ' '.join(unescape(re.sub('<[^>]+>', ' ', value or '')).split())
+
+    sections = []
+    for section in catalog['sections']:
+        groups = []
+        for group in section['categories']:
+            items = []
+            for item in group['items']:
+                price = item['price']
+                title = label(item['title'])
+                info = item.get('informational', False)
+                dated = item.get('requires_visit_date', False)
+                if (type(price) is not int or price < 0 or not title or
+                        type(info) is not bool or type(dated) is not bool):
+                    raise ValueError('Invalid cableway tariff')
+                items.append({'title': title, 'price': price, 'description': label(item.get('description')),
+                              'requires_visit_date': dated, 'informational': info,
+                              'information_text': label(item.get('information_text')) if info else ''})
+            if items:
+                groups.append({'title': label(group.get('title')), 'items': items})
+        if groups:
+            sections.append({'title': label(section.get('title')) or f'Раздел {len(sections)+1}',
+                             'groups': groups})
+    return {'sections': sections, 'online': service['payment_types']['online'] is True}
 
 
 def rates():

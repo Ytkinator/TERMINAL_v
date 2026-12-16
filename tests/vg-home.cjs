@@ -9,7 +9,7 @@ const base = 'http://localhost:19998';
   try {
     const page = await browser.newPage({viewport:{width:1080,height:1920},hasTouch:true});
     const errors = [];
-    let offline = false, reading = false;
+    let offline = false, reading = false, ticketsEnabled = true, ticketsOnline = true;
     const resort={enabled:true,bulletin:'Сегодня на горе <проверка>',
       trails:[{title:'Трасса 2',difficulty:'blue',status:'open',length:120,vertical_drop_m:25}],
       lifts:[{title:'Подъёмник К4',type:'conveyor',description:'С галереей',capacity_per_hour:450,status:'closed'},
@@ -40,7 +40,11 @@ const base = 'http://localhost:19998';
         '/api/vg/snapshot':{
           limits:entry({enabled:true,bounds:[100,300,100],presets:[100,200,300,500]}),
           rates:entry(staticRates),resort:entry(resort),
-          catalog:entry({catalog_config,day_types_calendar:[{date,type:'working'},{date:weekend,type:'weekend'}]}),
+          catalog:entry({catalog_config,ticket_section_enabled:ticketsEnabled,day_types_calendar:[{date,type:'working'},{date:weekend,type:'weekend'}]}),
+          tickets:entry({online:ticketsOnline,sections:['Взрослый','Детский','Премиум'].map((title,i)=>({
+            title,groups:[{title:'',items:[{title:'['+title+'] Проезд',price:800+i,requires_visit_date:i!==1},
+              {title:'Парк <img>',price:900,informational:true,information_text:'Только в кассе'}]}]
+          }))}),
           rent:entry({enabled:true,dates:[date,weekend],minutes:[60,90],
             offers:[{id:1,kind:'kit',title:'Лыжи',prices:{0:[2500,3000],1:[3000,3500]}},
               {id:1,kind:'category',title:'Шлем',prices:{0:[500,500],1:[600,600]}}]})
@@ -56,20 +60,31 @@ const base = 'http://localhost:19998';
     await page.locator('#weather span').filter({hasText:'-4 °C'}).waitFor();
     assert.match(await page.innerText('#clock'),/\d\d:\d\d/);
     assert.equal(await page.locator('nav button').count(),1);
-    assert.equal(await page.locator('[data-action="tickets"]').count(),0);
+    assert.equal(await page.locator('.cards [data-action="tickets"]').count(),1);
     assert.match(await page.innerText('footer'),/Система автоматизации Eskimos.ski/);
     assert.doesNotMatch(await page.innerText('footer'),/Оплата|Воробьёвы горы/);
     assert(await page.locator('.byline img').evaluate(i=>i.naturalWidth>0));
     assert(await page.locator('.hero img').evaluate(i=>i.naturalHeight>=i.clientHeight));
     const photos = page.locator('.cards button img');
-    assert.equal(await photos.count(),4);
+    assert.equal(await photos.count(),5);
     await photos.evaluateAll(images => Promise.all(images.map(image => image.decode())));
     assert(await photos.evaluateAll(images => images.every(i => i.naturalWidth && i.clientWidth && i.clientHeight)));
-    for (const name of ['pass','storage','rent','map','rates']) {
+    for (const name of ['pass','storage','rent','tickets','map','rates']) {
       await action(name);
       await page.locator('h1').waitFor();
       assert(await page.locator('#inside').evaluate(el => el.scrollHeight===el.clientHeight && el.scrollWidth===el.clientWidth));
       if (name==='pass') assert.match(await page.innerText('.passGroups'),/125/);
+      if (name==='tickets') {
+        assert.deepEqual(await page.locator('#cableTabs button').allTextContents(),['Взрослый','Детский','Премиум']);
+        await page.locator('.cableBuy img').evaluate(image=>image.decode());
+        for (let i=0;i<3;i++) {
+          await page.locator('#cableTabs button').nth(i).tap();
+          assert.match(await page.innerText('#cablePrices'),new RegExp(800+i+'\\s*₽'));
+          assert.equal(await page.locator('#cablePrices img').count(),0);
+          assert.match(await page.innerText('#cablePrices'),/Только в кассе/);
+          assert.equal((await page.innerText('#cablePrices')).includes('С выбором даты'),i!==1);
+        }
+      }
       if (name==='storage') {
         assert.equal(await page.locator('ol li').count(),3);
         assert.equal(await page.locator('ol + .lockerCost').count(),1);
@@ -212,14 +227,28 @@ const base = 'http://localhost:19998';
     await action('rent');
     assert(await page.isDisabled('[data-rent=review]'));
     await tap('#back');
+    await action('tickets');
+    assert.match(await page.innerText('#status'),/Данные на/);
+    await page.locator('#cableTabs button').nth(1).tap();
+    ticketsOnline=false;
+    await page.clock.fastForward(16000);
+    await page.locator('.cableBuy img').waitFor({state:'detached'});
+    assert.equal(await page.innerText('#cableTabs [aria-pressed=true]'),'Детский');
+    ticketsEnabled=false;
+    await page.clock.fastForward(16000);
+    await page.locator('#home').waitFor();
+    assert(!await page.isVisible('.cards [data-action=tickets]'));
+    ticketsEnabled=true;
+    await page.clock.fastForward(16000);
+    await page.locator('.cards [data-action=tickets]').waitFor();
     await page.route('**/api/**',route=>route.abort());
-    for (const name of ['pass','storage','rent','rates','map']) {
+    for (const name of ['pass','storage','rent','tickets','rates','map']) {
       await page.evaluate(n=>document.querySelector('#home [data-action="'+n+'"]').click(),name);
       assert(await page.isVisible('#inside h1'));
       assert(!await page.isVisible('#inside .loading'));
       await tap('#back');
     }
     assert.deepEqual(errors,[]);
-    console.log('VG catalog OK. Five sections, bounds, local checkout, reset, offline fallback, no sales.');
+    console.log('VG catalog OK. Six sections, bounds, local checkout, reset, offline fallback, no sales.');
   } finally { await browser.close(); }
 })().catch(err=>{console.error(err);process.exitCode=1;});

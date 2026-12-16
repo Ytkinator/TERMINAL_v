@@ -16,6 +16,45 @@ def profile(name='Test'):
 
 
 class LocalCatalog(unittest.TestCase):
+    @patch.object(sync.vg_public, 'read')
+    def test_widget_ticket_sections_are_isolated_and_survive_restart(self, read):
+        service = {'code': 'tickets', 'enabled': True, 'payment_types': {'online': True}}
+        services = {'services': [service]}
+        row = {'title': 'Туда', 'price': 850, 'requires_visit_date': True, 'private': 'ignore'}
+        group = {'title': '', 'items': [row, {'title': 'Парк', 'price': 1000, 'informational': True,
+                                            'information_text': '<b>Только в кассе</b>'}]}
+        section = {'title': 'Взрослый', 'categories': [group, {'items': []}]}
+        catalog = {'layout_version': 2, 'sections': [section, {'title': 'Детский', 'categories': []}]}
+        response = {'items': [{'title': 'Другой билет'}],
+                    'button_catalogs': {'tickets': catalog, 'tickets_2': {'sections': []}}}
+        read.side_effect = [services, response]
+        self.service.refresh('tickets')
+        saved = sync.Snapshot(profile(), self.directory).view()['tickets']['data']
+        self.assertTrue(saved['online'])
+        self.assertEqual([s['title'] for s in saved['sections']], ['Взрослый'])
+        groups = saved['sections'][0]['groups']
+        self.assertEqual(len(groups), 1)
+        first, second = groups[0]['items']
+        self.assertTrue(first['requires_visit_date'])
+        self.assertEqual(first['price'], 850)
+        self.assertNotIn('private', first)
+        self.assertEqual(second['information_text'], 'Только в кассе')
+        row['price'] = -1
+        read.side_effect = [services, response]
+        self.assertRaises(ValueError, self.service.refresh, 'tickets')
+        self.assertEqual(self.service.view()['tickets']['data'], saved)
+        service['enabled'] = False
+        read.side_effect = [services]
+        self.service.refresh('tickets')
+        self.assertEqual(self.service.view()['tickets']['data'], {'sections': [], 'online': False})
+
+    @patch.object(sync.vg_public, 'read')
+    def test_no_fallback_to_unrelated_ticket_buttons(self, read):
+        read.side_effect = [{'services': [{'code':'tickets', 'enabled':True}]},
+                            {'items': [{'title':'Тест'}], 'button_catalogs':{'tickets_2':{}}}]
+        self.assertRaises(KeyError, self.service.refresh, 'tickets')
+        self.assertNotIn('tickets', self.service.view())
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

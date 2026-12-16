@@ -78,6 +78,13 @@ nav svg{stroke-width:1.6}
 .cards button:first-child>svg{transform:rotate(-13deg)}
 .cards b {position:absolute;bottom:.78rem;right:.82rem;border:2px solid white;color:white;width:2.08rem;height:2.08rem;border-radius:100%;background:var(--orange);display:grid;place-items:center}
 .cards b svg{width:58%;height:58%;stroke-width:3}
+.cards [data-action=tickets] img{object-position:70% 55%}
+.cards [data-action=tickets]::before{background:linear-gradient(90deg,#f8fbff 1%,#f8fbfff2 16%,#f8fbff00 58%)}
+@media (min-aspect-ratio: 5/4) {
+ .cards:has([data-action=tickets]:not([hidden])){grid-template-columns:repeat(6,1fr)}
+ .cards:has([data-action=tickets]:not([hidden])) button{grid-column:span 2;font-size:1.55rem}
+ .cards:has([data-action=tickets]:not([hidden])) button:nth-last-child(-n+2){grid-column:span 3}
+}
 footer {justify-content:center;margin:auto 0 0;background:var(--navy);border-radius:1rem 1rem 0 0;color:white;height:5vh;padding:0 1.27rem;font-size:.8rem;font-weight:600}
 .byline{gap:.27em;font-size:1.06em;white-space:nowrap;letter-spacing:.005em}
 .byline img{filter:brightness(0) invert(1);height:1.94em;width:auto;object-fit:contain;margin-right:.25em}
@@ -164,7 +171,7 @@ dialog .close{flex:none}
  #home{grid-template-rows:1fr 1.18fr}
  .hero{grid-template-rows:minmax(0,1fr) 7vh}
  .hero img{object-position:43% center}
- .cards{grid-template:repeat(4,1fr)/1fr}
+ .cards{grid-template-columns:1fr;grid-template-rows:none;grid-auto-rows:minmax(0,1fr)}
  .cards button img{width:67%}
  .cards button::before{width:68%}
  nav{font-size:1rem;grid-template-columns:1.4fr 1fr}
@@ -185,6 +192,9 @@ dialog .close{flex:none}
  .cards button {font-size:1.9rem;gap:.45rem}
  .cards button img{width:74%}
  .cards button::before{width:75%}
+ .cards [data-action=tickets]{font-size:1.65rem}
+ .cards [data-action=tickets] img{width:68%}
+ .cards [data-action=tickets]::before{width:69%}
  .cards b{bottom:1rem;right:1rem}
  nav button,#weather{gap:.62rem;font-size:1.24rem}
  #date{font-size:.92rem}
@@ -361,3 +371,39 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
 
 .orderReview dl>.ruleChangeLine{padding:.75rem 1rem;border-radius:.9rem;background:#eef5ff;color:#12366d}
 .orderReview .ruleChangeLine dd{font-size:1.04rem;overflow-wrap:anywhere}
+
+/* Cableway catalog and the public ticket page on the guest's own phone. */
+#cableTickets{min-height:100%;display:flex;flex-direction:column;gap:1.1rem}
+.cableHeading{display:flex;flex-direction:column;justify-content:center;gap:.44rem;min-height:15vh;padding:1.36rem;border-radius:1rem;
+ background:linear-gradient(90deg,#eef6ff 3%,#eef6fff5 23%,#eef6ff00 68%),url('/images/vg/cableway-vg.webp') right 56%/cover}
+.cableHeading span{display:flex;align-items:center;gap:.48rem;color:var(--blue);font-size:1rem;font-weight:700}
+.cableHeading svg{color:var(--orange);transform:rotate(-12deg)}
+.cableHeading h1{max-width:60%;font-size:2rem;text-shadow:0 1px 5px white}
+#cableTabs{display:flex;gap:.55rem;margin-bottom:.93rem;flex-wrap:wrap}
+#cableTabs button{flex:1 1 7rem;min-height:3.2rem;padding:.53rem;background:var(--ice);border:2px solid #cde2ff;border-radius:.72rem;font-size:1.08rem;overflow-wrap:anywhere}
+#cableTabs button[aria-pressed=true]{color:white;background:var(--navy);border-color:var(--navy)}
+#cablePrices section{border:2px solid var(--line);border-radius:1rem;padding:0 1.12rem}
+#cablePrices section+section{margin-top:.64rem}
+#cablePrices h2{padding-top:.9rem;font-size:1rem;color:#436283}
+.cableRow{display:flex;align-items:center;justify-content:space-between;gap:.8rem;padding:1.14rem 0;font-size:1.14rem;line-height:1.25;overflow-wrap:anywhere}
+.cableRow+.cableRow{border-top:2px solid #e1ebf8}
+.cableRow b{font-size:1.27rem;letter-spacing:-.03em;white-space:nowrap;color:var(--blue)}
+.cableRow p{margin-top:.34rem;display:flex;align-items:center;gap:.35rem;font-size:.88rem;color:#3e6089}
+.cableRow p svg{width:1.04em;height:1.04em}
+.cableRow .cableInfo{font-size:.84rem;font-weight:600;color:#5a6070}
+.cableBuy{margin-top:auto;display:flex;align-items:center;gap:1.1rem;border-radius:1rem;padding:1rem 1.3rem 1rem 1rem;background:var(--ice)}
+.cableBuy img{width:min(28vw,15.7vh);height:auto;image-rendering:pixelated;border-radius:.62rem}
+.cableBuy h2{font-size:1.28rem}
+.cableBuy h2+p{margin-top:.5rem;font-size:1rem}
+@media(min-aspect-ratio:3/4) and (max-aspect-ratio:5/4) {
+ .cableRow{padding:.8rem 0}
+ #cableTickets{gap:.82rem}
+}
+@media(min-aspect-ratio:5/4) {
+ #cableTickets{display:grid;grid-template: auto 1fr / 1fr 18rem;align-items:start;gap:1rem}
+ .cableHeading{grid-column:1/-1;min-height:12vh;background-size:100% 100%,55% auto;background-color:var(--ice);background-repeat:no-repeat;background-image:linear-gradient(90deg,var(--ice) 45%,transparent 73%),url('/images/vg/cableway-vg.webp')}
+ .cableHeading h1{font-size:1.8rem}
+ .cableBuy{flex-direction:column;text-align:center;padding:1rem;align-self:stretch;margin-top:0;justify-content:center}
+ .cableBuy img{width:11rem}
+ .cableRow{padding:.75rem 0;font-size:1.05rem}
+}
