@@ -82,14 +82,15 @@ def send_to_dc(xml_str, timeout=DC_TIMEOUT):
     data = xml_str.encode('utf-8')
 
     print(f'[DC] >>> POST {url}')
-    print(f'[DC] >>> {xml_str}')
 
     req = urllib.request.Request(
         url,
         data=data,
         headers={
             'Content-Type': 'text/xml',
-            'Accept': 'text/html',
+            # INPAS returns an XML errorcode for a failed device exchange.
+            # With text/html the same failure is reported as an opaque 404.
+            'Accept': 'text/xml',
             'Connection': 'Keep-Alive',
         },
         method='POST'
@@ -103,12 +104,9 @@ def send_to_dc(xml_str, timeout=DC_TIMEOUT):
                 decoded = resp_body.decode('windows-1251')
             except UnicodeDecodeError:
                 decoded = resp_body.decode('utf-8', errors='replace')
-            print(f'[DC] <<< {decoded[:500]}')
             return decoded
     except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8', errors='replace')
-        print(f'[DC] <<< HTTP {e.code}: {body[:300]}')
-        raise Exception(f'DC HTTP error {e.code}: {body[:200]}')
+        raise RuntimeError(f'DC HTTP error {e.code}') from e
 
 
 def parse_response(xml_str):
@@ -116,24 +114,45 @@ def parse_response(xml_str):
     result = {}
     try:
         root = ET.fromstring(xml_str)
+        if root.tag != 'response':
+            return {'_parse_error': 'Unexpected response'}
         for child in root:
             if child.tag == 'field':
                 fid = child.get('id', '')
+                if fid in result:
+                    return {'_parse_error': 'Duplicate field'}
                 result[fid] = child.text or ''
             else:
-                result[child.tag] = child.text or ''
+                if child.tag == 'errorcode':
+                    return {'errorcode': (child.text or '').strip() or 'unknown'}
+                if not child.tag.isdigit():
+                    result[child.tag] = child.text or ''
     except ET.ParseError as e:
         result['_parse_error'] = str(e)
-        result['_raw'] = xml_str
     return result
 
 
 def is_success(fields):
     """Check if response indicates success."""
-    code = fields.get(F_RESPONSE, '')
-    message = fields.get(F_MESSAGE, '').upper()
-    # DC returns '00' or '1' for success, and message contains 'ОДОБРЕНО'
-    return code in ('00', '1') or 'ОДОБРЕН' in message
+    # A decline can also contain "ОДОБРЕН" (e.g. "НЕ ОДОБРЕНО").
+    # Only the structured approval codes count.
+    return ('errorcode' not in fields and '_parse_error' not in fields
+            and fields.get(F_RESPONSE, '').strip() in ('00', '1'))
+
+
+def link_status(fields):
+    """Classify a test exchange without returning any bank identifiers or receipts."""
+    code = fields.get('errorcode', '')
+    confirmed = (is_success(fields)
+                 and fields.get(F_OPERATION, OP_TEST).strip() == OP_TEST
+                 and bool(TERMINAL_ID)
+                 and fields.get(F_TERMINAL, '').strip() == TERMINAL_ID)
+    if confirmed:
+        return {'success': True, 'connected': True}
+    return {'success': False, 'connected': False,
+            'error': {'13': 'No communication with pin pad', '16': 'Device busy',
+                      '1': 'Device timeout'}.get(code, 'Terminal response not confirmed'),
+            'dc_error': code if code.isdigit() and len(code) < 4 else None}
 
 
 # ---------------------------------------------------------------------------
@@ -210,10 +229,7 @@ class PaymentHandler(http.server.BaseHTTPRequestHandler):
             xml_req = build_xml(OP_TEST, timeout_sec=60)
             xml_resp = send_to_dc(xml_req, timeout=30)
             fields = parse_response(xml_resp)
-            resp = self._make_response(fields)
-            resp['success'] = True
-            resp['connected'] = True
-            self._send_json(200, resp)
+            self._send_json(200, link_status(fields))
         except urllib.error.URLError as e:
             self._send_json(200, {
                 'success': False, 'connected': False,
@@ -243,10 +259,11 @@ class PaymentHandler(http.server.BaseHTTPRequestHandler):
 
     # --- Payment endpoints ---
 
-    def _handle_pay(self):
+    def _handle_pay(self, params=None):
         """POST /api/pay  {amount: kopecks, order_id: string}"""
         try:
-            params = self._read_json()
+            if params is None:
+                params = self._read_json()
             amount = params.get('amount')
             order_id = params.get('order_id', '')
 
@@ -327,11 +344,7 @@ class PaymentHandler(http.server.BaseHTTPRequestHandler):
             xml_req = build_xml(OP_TEST, timeout_sec=30)
             xml_resp = send_to_dc(xml_req, timeout=15)
             fields = parse_response(xml_resp)
-            self._send_json(200, {
-                'success': True, 'connected': True,
-                'message': fields.get(F_MESSAGE, ''),
-                'all_fields': fields,
-            })
+            self._send_json(200, link_status(fields))
         except urllib.error.URLError:
             self._send_json(200, {
                 'success': False, 'connected': False,

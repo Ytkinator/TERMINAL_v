@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Воробьёвы горы · Услуги курорта</title>
+  <link rel="icon" href="data:,">
+  <link rel="preload" href="/images/vg/centenary-hero-mobile.webp" as="image" media="(max-aspect-ratio: 5/4)">
+  <link rel="preload" href="/images/vg/centenary-skipass.webp" as="image">
+  <link rel="preload" href="/images/vg/centenary-rent.webp" as="image">
+  <link rel="preload" href="/images/vg/centenary-lockers.webp" as="image">
+  <link rel="stylesheet" href="/vg-home.css">
+</head>
+<body data-catalog-only="true">
+  <main>
+    <header>
+      <button id="back" data-action="home" hidden><i data-lucide="chevron-left"></i>На главную</button>
+      <div id="date"></div>
+      <button id="brand" data-action="home" aria-label="Воробьёвы горы, на главную"><img src="/images/vg/centenary-wordmark.webp" alt="Воробьёвы горы"></button>
+      <div id="clock"><i data-lucide="clock-3"></i><time></time></div>
+    </header>
+    <section id="home">
+      <div class="hero">
+        <picture>
+          <source media="(max-aspect-ratio: 5/4)" srcset="/images/vg/centenary-hero-mobile.webp">
+          <img src="/images/vg/centenary-hero.webp" alt="">
+        </picture>
+        <nav>
+          <button data-action="map"><i data-lucide="map-pin"></i>Карта курорта</button>
+          <div id="weather"><i data-lucide="cloud"></i><span>— °C</span></div>
+        </nav>
+      </div>
+      <div class="cards">
+        <button data-action="pass"><img src="/images/vg/centenary-skipass.webp" alt=""><i data-lucide="ticket"></i>Скипасс<b><i data-lucide="chevron-right"></i></b></button>
+        <button data-action="storage"><img src="/images/vg/centenary-lockers.webp" alt=""><i data-lucide="lock-keyhole"></i>Хранение<b><i data-lucide="chevron-right"></i></b></button>
+        <button data-action="rent"><img src="/images/vg/centenary-rent.webp" alt=""><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M12 16 3 6Q1 3 3 2Q5 1 8 4L29 26 26 29 16 20M4 29 1 26 23 4Q27 0 29 2Q31 4 28 7Z"/></svg>Прокат<b><i data-lucide="chevron-right"></i></b></button>
+        <button data-action="rates"><img src="/images/vg/tariffs.webp" alt=""><i data-lucide="tag"></i>Тарифы<b><i data-lucide="chevron-right"></i></b></button>
+      </div>
+    </section>
+    <section id="inside" hidden></section>
+    <footer>
+      <span class="byline"><img src="/images/eskimos_logo_trans.png" alt=""><span>Система автоматизации <b>Eskimos.ski</b></span></span>
+      <span id="status" role="status"></span>
+    </footer>
+  </main>
+  <dialog id="dialog" aria-labelledby="modalTitle"></dialog>
+  <script>
+    // Keep an incomplete first load out of service. Never reload an active guest session.
+    (() => {
+      const root = document.documentElement;
+      const panel = document.querySelector('main');
+      panel.inert = true;
+      window.addEventListener('DOMContentLoaded', () => {
+        if (root.dataset.kioskReady === 'true') {
+          panel.inert = false;
+          return;
+        }
+        document.title += ' [VG-START]';
+        document.querySelector('#status').textContent = 'Не удалось запустить меню. Коснитесь экрана для повтора.';
+        document.addEventListener('pointerdown', () => location.reload(), { once: true });
+      }, { once: true });
+    })();
+  </script>
+  <script defer src="/lucide.min.js"></script>
+  <script defer src="/qrcode.min.js"></script>
+  <script defer src="/vg-payment.js"></script>
+  <script defer src="/vg-rent.js"></script>
+  <script defer src="/vg-pass.js"></script>
+  <script defer src="/vg-home.js"></script>
+</body>
+</html>

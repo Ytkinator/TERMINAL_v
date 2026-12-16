@@ -1,0 +1,138 @@
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import vg_sync as sync
+
+
+def profile(name='Test'):
+    return SimpleNamespace(TERMINAL_NAME=name, TERMINAL_ID='2', TERMINAL_CODE='do-not-store',
+                           BACKEND_API_BASE_URL='https://vg-admin.eskimos.ski',
+                           rewrite_backend_asset_url=lambda url: url)
+
+
+class LocalCatalog(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+        self.service = sync.Snapshot(profile(), self.directory)
+
+    @patch.object(sync.vg_public, 'read', side_effect=TimeoutError())
+    @patch.object(sync, 'post')
+    def test_resort_uses_crm_and_clears_an_empty_map(self, post, read):
+        post.return_value = {'data': {'trails': [{'enabled': True, 'title': 'А', 'vertical_drop_m': 50}], 'lifts': []}}
+        self.service.refresh('resort')
+        post.assert_called_once_with('https://vg-admin.eskimos.ski/api/v1/tickets/terminal/resort-map',
+                                     {'terminal_code': profile().TERMINAL_CODE})
+        self.assertEqual(self.service.view()['resort']['data']['trails'][0]['vertical_drop_m'], 50)
+        self.assertNotIn(profile().TERMINAL_CODE, self.service.path('resort').read_text())
+        post.return_value = {'data': {'trails': [], 'lifts': []}}
+        self.service.refresh('resort')
+        self.assertEqual(self.service.view()['resort']['data']['trails'], [])
+        other = profile()
+        other.BACKEND_API_BASE_URL = 'https://example.test'
+        with self.assertRaises(ValueError):
+            sync.load_resort(other)
+        self.assertEqual(post.call_count, 2)
+
+    def test_persistent_scoped_and_corruption(self):
+        self.service.loaders['rates'] = lambda: {'locker':[100,30]}
+        self.service.refresh('rates')
+        self.assertEqual(self.service.view(), sync.Snapshot(profile(), self.directory).view())
+        self.assertFalse(sync.Snapshot(profile('different'), self.directory).view())
+        path = self.service.path('rates')
+        path.write_text(path.read_text().replace('100', '999', 1))
+        self.assertFalse(sync.Snapshot(profile(), self.directory).view())
+
+    def test_failure_retains_last_data_and_recovery(self):
+        self.service.loaders['rent'] = lambda: {'enabled': True}
+        self.service.refresh('rent')
+        def outage():
+            self.service.stop.set()
+            raise TimeoutError()
+        self.service.loaders['rent'] = outage
+        self.service.run('rent')
+        self.assertTrue(self.service.view()['rent']['stale'])
+        self.assertTrue(self.service.view()['rent']['data']['enabled'])
+        self.service.loaders['rent'] = lambda: {'enabled': False}
+        self.service.refresh('rent')
+        self.assertFalse(self.service.view()['rent']['stale'])
+        self.assertFalse(self.service.view()['rent']['data']['enabled'])
+
+    def test_atomic_write(self):
+        self.service.loaders['limits'] = lambda: {'enabled': True}
+        self.service.refresh('limits')
+        with patch.object(sync.os, 'replace', side_effect=OSError):
+            self.service.loaders['limits'] = lambda: {'enabled': False}
+            self.assertRaises(OSError, self.service.refresh, 'limits')
+        self.assertTrue(sync.Snapshot(profile(), self.directory).view()['limits']['data']['enabled'])
+
+    def test_read_while_upstream_blocked(self):
+        self.service.loaders['rent'] = lambda: {'enabled': True}
+        self.service.refresh('rent')
+        started, release = threading.Event(), threading.Event()
+        def slow():
+            started.set()
+            release.wait(5)
+            return {'enabled':False}
+        self.service.loaders['rent'] = slow
+        task = threading.Thread(target=self.service.refresh, args=('rent',))
+        task.start()
+        self.assertTrue(started.wait(1))
+        self.assertTrue(self.service.view()['rent']['data']['enabled'])
+        release.set()
+        task.join()
+        self.assertFalse(self.service.view()['rent']['data']['enabled'])
+
+    @patch.object(sync, 'post')
+    def test_catalog_allowlist(self, post):
+        source = {'terminal_name':'Test','terminal_code':'do-not-store', 'private':'hidden',
+                  'day_types_calendar':[{'date':'2026-12-15','type':'weekend'}],
+                  'catalog_config':{'buttons':[]},'ticket_section_enabled':False,
+                  'skipass_topup_section_enabled':False}
+        post.return_value = source
+        self.service.refresh('catalog')
+        saved = self.service.path('catalog').read_text()
+        self.assertNotIn('do-not-store',saved)
+        self.assertNotIn('hidden',saved)
+        self.assertEqual(json.loads(saved)['data']['day_types_calendar'][0]['type'],'weekend')
+        source['terminal_name'] = 'another'
+        with self.assertRaises(ValueError):
+            self.service.refresh('catalog')
+        self.assertEqual(saved, self.service.path('catalog').read_text())
+
+    def test_price_grid_matches_minimum_and_overtime(self):
+        line = {'unit_price':2500, 'tariff':{'day_type':0,'pricing_model':'legacy',
+                'duration_hours':1, 'base_price':2500, 'has_overtime_charge':True,
+                'overtime_division_minutes':30,'overtime_division_price':500}}
+        self.assertEqual(sync.price_grid(line,[60,90,120],0), [2500,3000,3500])
+        self.assertIsNone(sync.price_grid(line,[60],1))
+        line['unit_price'] = 1
+        self.assertRaises(ValueError,sync.price_grid,line,[60],0)
+        line['tariff']['pricing_model'] = 'calendar'
+        self.assertIsNone(sync.price_grid(line,[60],0))
+
+    @patch.object(sync.vg_public,'read')
+    @patch.object(sync,'post')
+    def test_rent_read_only_per_day_type(self, post, read):
+        read.return_value = {'items':{'enabled':True, 'today':'2026-12-15','last_date':'2026-12-17',
+            'offers':[{'id':7,'kind':'category','title':'Шлем'}],
+            'duration':{'min_minutes':60,'max_minutes':90,'step_minutes':30},
+            'day_types':{'2026-12-15':0,'2026-12-16':0,'2026-12-17':1}}}
+        def quote(url, payload):
+            self.assertEqual(url,sync.QUOTE)
+            self.assertEqual(list(payload),['items'])
+            item = payload['items'][0]
+            self.assertEqual(item['mode'],'new')
+            self.assertEqual(item['selection'],[{'quantity':1,'kind':'category','id':7}])
+            line = {'id':7,'kind':'category','unit_price':500,
+                    'tariff':{'day_type':3,'pricing_model':'legacy','duration_hours':12,'base_price':500}}
+            return {'currency':'RUB','items':[{'payload':{'lines':[line]}}]}
+        post.side_effect = quote
+        self.assertEqual(sync.load_rent()['offers'][0]['prices'],{'0':[500,500],'1':[500,500]})
+        self.assertEqual(post.call_count,2)

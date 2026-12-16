@@ -244,7 +244,9 @@ const TicketService = {
 
     // Try local print server (silent, like PhotoBudka)
     this._printViaServer(pdfDataURL, ticket, function(success) {
-      if (success) {
+      if (document.body.dataset.rehearsal) {
+        if (onDone) onDone();
+      } else if (success) {
         console.log('[PRINT] Sent PDF via server GDI: ' + ticket.number);
         if (onDone) setTimeout(onDone, 500);
       } else {
@@ -450,7 +452,7 @@ const TicketService = {
     if (!pdfDataURL) { callback(false); return; }
 
     var xhr = new XMLHttpRequest();
-    xhr.open('POST', 'http://localhost:9999/print', true);
+    xhr.open('POST', document.body.dataset.rehearsal ? '/print' : 'http://localhost:9999/print', true);
     xhr.setRequestHeader('Content-Type', 'application/json');
     xhr.timeout = 5000;
     xhr.onload = function() {

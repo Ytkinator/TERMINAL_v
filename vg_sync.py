@@ -1,0 +1,223 @@
+"""Read-only background synchronization for the VG catalog kiosk.
+
+Only published catalog fields are cached. Per-source atomic files allow a
+working catalog to survive a restart, a failed sync or a widget outage.
+"""
+from datetime import date
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import threading
+import time
+import urllib.error
+import urllib.request
+
+import vg_public
+
+RENT = 'https://stkvg.ru/api/v1/widget/catalog/rent'
+QUOTE = 'https://stkvg.ru/api/v1/widget/quote'
+INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 90}
+
+
+def post(url, payload, headers=None):
+    client = urllib.request.build_opener(vg_public.NoRedirect())
+    req = urllib.request.Request(url, data=json.dumps(payload).encode(),
+                                 headers={'Accept': 'application/json', 'Content-Type': 'application/json',
+                                          **(headers or {})})
+    with client.open(req, timeout=10) as response:
+        return json.loads(response.read(3_000_000))
+
+
+def terminal_api(server):
+    if server.BACKEND_API_BASE_URL != 'https://vg-admin.eskimos.ski':
+        raise ValueError('Different school')
+    return server.BACKEND_API_BASE_URL + '/api/v1/tickets/terminal/'
+
+
+def load_resort(server):
+    response = post(terminal_api(server) + 'resort-map', {'terminal_code': server.TERMINAL_CODE})
+    return vg_public.resort(response['data'])
+
+
+def load_catalog(server):
+    base = server.BACKEND_API_BASE_URL
+    data = post(terminal_api(server) + 'categories',
+                {'terminal_name': server.TERMINAL_NAME, 'terminal_code': server.TERMINAL_CODE},
+                {'Cookie': 'terminal_id=' + str(server.TERMINAL_ID)})
+    if data['terminal_name'] != server.TERMINAL_NAME:
+        raise ValueError('Different terminal')
+    calendar = []
+    for row in data['day_types_calendar']:
+        if row['type'] not in ('working', 'weekend', 'holiday'):
+            raise ValueError('Unknown day')
+        calendar.append({'date': date.fromisoformat(row['date']).isoformat(), 'type': row['type']})
+    if not calendar or len({d['date'] for d in calendar}) != len(calendar):
+        raise ValueError('Invalid calendar')
+    buttons = []
+    config = data['catalog_config']
+    for b in ([] if config is None else config['buttons']):
+        if b['type'] not in ('tickets', 'skipass_topups') or b.get('enabled') is False:
+            continue
+        sections = []
+        for s in b['sections']:
+            groups = []
+            for g in s['groups']:
+                items = []
+                for item in g['items']:
+                    if not item['id'] or not item['name'] or type(item['price']) is not int or item['price'] < 0:
+                        raise ValueError('Invalid tariff')
+                    clean = {k: item.get(k) for k in ('id', 'name', 'price', 'age', 'day_type',
+                                                       'description', 'image_position')}
+                    url = server.rewrite_backend_asset_url(item.get('image_url'))
+                    if isinstance(url, str) and url.startswith((base + '/storage/', base + '/timeline/')):
+                        clean['image_url'] = server.cache_backend_asset_url(url)
+                    items.append(clean)
+                groups.append({'title': g.get('title'), 'items': items})
+            sections.append({'title': s['title'], 'groups': groups})
+        buttons.append({'type': b['type'], 'title': b['title'], 'description': b.get('description'),
+                        'sections': sections})
+    return {'payment_mode': data.get('payment_mode', 'disabled'), 'payment_provider': data.get('payment_provider'),
+            'catalog_config': {'buttons': buttons}, 'day_types_calendar': calendar,
+            'skipass_topup_section_enabled': data['skipass_topup_section_enabled'] is True,
+            'ticket_section_enabled': data['ticket_section_enabled'] is True}
+
+
+def price_grid(line, minutes, day):
+    # Mirror RentalWidgetPricing::price only for the published legacy model.
+    # Do not infer the price of an unsupported session/calendar tariff.
+    t = line['tariff']
+    if t['pricing_model'] != 'legacy' or t['day_type'] not in (day, 3):
+        return None
+    base = t['base_price']
+    included = max(1, math.floor(float(t['duration_hours']) * 60 + .5))
+    step = t.get('overtime_division_minutes') or 0
+    extra = t.get('overtime_division_price') or 0
+    if any(type(n) is not int or n < 0 for n in (base, step, extra)):
+        raise ValueError('Invalid rental tariff')
+    prices = []
+    for duration in minutes:
+        periods = math.ceil(max(0, duration-included)/step) if t.get('has_overtime_charge') and step else 0
+        prices.append(base + periods*extra)
+    if prices[0] != line['unit_price']:
+        raise ValueError('Unexpected rental quote')
+    return prices
+
+
+def quote_lines(pickup_date, minutes, selection):
+    # Same non-reserving quote as the public rental form. Never call order or payment routes.
+    try:
+        answer = post(QUOTE, {'items': [{'type': 'rent', 'mode': 'new', 'pickup_date': pickup_date,
+                                        'duration_minutes': minutes, 'selection': selection}]})
+    except urllib.error.HTTPError as error:
+        if error.code != 422:
+            raise
+        # A missing size/category must not hide unrelated items.
+        if len(selection) == 1:
+            return []
+        return [line for entry in selection for line in quote_lines(pickup_date, minutes, [entry])]
+    if answer['currency'] != 'RUB':
+        raise ValueError('Unexpected currency')
+    lines = answer['items'][0]['payload']['lines']
+    if {(l['kind'], l['id']) for l in lines} != {(s['kind'], s['id']) for s in selection}:
+        raise ValueError('Incomplete quote')
+    return lines
+
+
+def load_rent():
+    data = vg_public.read(RENT)['items']
+    if not data['enabled'] or not data['offers']:
+        return {'enabled': False}
+    duration = data['duration']
+    lo, hi, step = [duration[k] for k in ('min_minutes', 'max_minutes', 'step_minutes')]
+    if not (0 < lo <= hi and step > 0 and (hi-lo)//step <= 500):
+        raise ValueError('Unknown rental duration')
+    minutes = list(range(lo, hi+1, step))
+    dates = {date.fromisoformat(d).isoformat(): day for d, day in data['day_types'].items()
+             if day in (0, 1, 2) and data['today'] <= d <= data['last_date']}
+    if data['today'] not in dates:
+        raise ValueError('Missing rental dates')
+    offers = {}
+    for item in data['offers']:
+        kind, ident = item['kind'], item['id']
+        if kind not in ('kit', 'category') or type(ident) is not int or ident <= 0 or not item['title']:
+            raise ValueError('Invalid rental item')
+        offers[kind, ident] = {'kind': kind, 'id': ident, 'title': item['title'],
+                               'description': item.get('description'), 'prices': {}}
+    if len(offers) > 50:
+        raise ValueError('Unexpected catalog size')
+    selection = [{'kind': kind, 'id': ident, 'quantity': 1} for kind, ident in offers]
+    for day in sorted(set(dates.values())):
+        pickup = min(d for d, value in dates.items() if value == day)
+        for line in quote_lines(pickup, lo, selection):
+            grid = price_grid(line, minutes, day)
+            if grid:
+                offers[line['kind'], line['id']]['prices'][str(day)] = grid
+    return {'enabled': True, 'minutes': minutes, 'dates': sorted(dates), 'offers': list(offers.values())}
+
+
+class Snapshot:
+    def __init__(self, server, directory):
+        identity = [server.BACKEND_API_BASE_URL, server.TERMINAL_ID, server.TERMINAL_NAME]
+        self.scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:20]
+        self.directory = Path(directory)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.entries = {}
+        self.failed = set()
+        self.loaders = {'catalog': lambda: load_catalog(server), 'rates': vg_public.rates,
+                        'limits': vg_public.limits, 'rent': load_rent, 'resort': lambda: load_resort(server)}
+        for key in INTERVALS:
+            try:
+                entry = json.loads(self.path(key).read_bytes())
+                raw = json.dumps(entry['data'], sort_keys=True).encode()
+                if (entry['scope'] == self.scope and entry['key'] == key and
+                        entry['checksum'] == hashlib.sha256(raw).hexdigest() and
+                        0 < entry['updated'] <= time.time()+60 and isinstance(entry['data'], dict)):
+                    self.entries[key] = entry
+            except (OSError, KeyError, TypeError, ValueError):
+                continue
+
+    def path(self, key):
+        version = 2 if key == 'resort' else 1
+        return self.directory / f'vg-v{version}-{self.scope}-{key}.json'
+
+    def refresh(self, key):
+        data = self.loaders[key]()
+        raw = json.dumps(data, sort_keys=True).encode()
+        entry = {'data': data, 'key': key, 'scope': self.scope, 'updated': int(time.time()),
+                 'checksum': hashlib.sha256(raw).hexdigest()}
+        self.directory.mkdir(exist_ok=True, parents=True)
+        path = self.path(key)
+        tmp = path.with_suffix('.tmp')
+        with tmp.open('w', encoding='utf-8') as out:
+            json.dump(entry, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        with self.lock:
+            self.entries[key] = entry
+            self.failed.discard(key)
+
+    def view(self):
+        with self.lock:
+            return {k: {'data': v['data'], 'updated': v['updated'],
+                        'stale': k in self.failed or time.time()-v['updated'] > INTERVALS[k]+60}
+                    for k, v in self.entries.items()}
+
+    def run(self, key):
+        while not self.stop.is_set():
+            try:
+                self.refresh(key)
+                wait = INTERVALS[key]
+            except Exception:
+                # A failed source must neither replace a good snapshot nor stop the worker.
+                with self.lock:
+                    self.failed.add(key)
+                wait = 45
+            self.stop.wait(wait)
+
+    def start(self):
+        for key in INTERVALS:
+            threading.Thread(target=self.run, args=(key,), daemon=True, name='vg-'+key).start()

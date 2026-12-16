@@ -333,11 +333,17 @@ function renderConfiguredSkipassTopup() {
     groups.appendChild(section);
   });
   var payButton = document.getElementById('terminal-configured-topup-pay');
+  if (document.body.dataset.catalogOnly) {
+    payButton.disabled = true;
+    payButton.textContent = 'Оплата отключена';
+    return;
+  }
   payButton.disabled = !selectedSkipassTariff;
   payButton.textContent = selectedSkipassTariff ? 'Оплатить ' + formatPrice(Number(selectedSkipassTariff.price)) + ' ₽' : 'Выберите тариф';
 }
 
 function startConfiguredSkipassTopupPayment() {
+  if (document.body.dataset.catalogOnly) return;
   if (paymentInProgress) return;
   if (!selectedSkipassCardId || !selectedSkipassTariff) { showAlert('Выберите тариф и сканируйте скипасс'); return; }
   var buttonCode = activeTerminalCatalogButton.code;
@@ -359,6 +365,11 @@ function startConfiguredSkipassTopupPayment() {
 function renderTerminalCatalogTickets() {
   var button = activeTerminalCatalogButton;
   if (!button) return;
+  if (document.body.dataset.catalogOnly) {
+    var pay = document.querySelector('#screen-catalog-tickets .tkt-pay-btn');
+    pay.disabled = true;
+    pay.textContent = 'Оплата отключена';
+  }
   document.getElementById('terminal-catalog-tickets-title').textContent = button.title;
   document.getElementById('terminal-catalog-tickets-description').textContent = button.description || '';
   var tabs = document.getElementById('terminal-catalog-tickets-tabs');
@@ -433,7 +444,7 @@ function renderTerminalCatalogTickets() {
 var TRANSLATE_LANGMAP = { en: 'ru|en', ar: 'ru|ar', zh: 'ru|zh-CN' };
 
 function translateText(text, targetLang, callback) {
-  if (!text || targetLang === 'ru') { callback(text); return; }
+  if (document.body.dataset.rehearsal || !text || targetLang === 'ru') { callback(text); return; }
   var pair = TRANSLATE_LANGMAP[targetLang];
   if (!pair) { callback(text); return; }
 
@@ -3943,6 +3954,7 @@ setInterval(updateDateTime, 10000);
 
 // === Weather (Open-Meteo, Воробьёвы горы) ===
 function updateWeather() {
+  if (document.body.dataset.rehearsal) return;
   var xhr = new XMLHttpRequest();
   xhr.open('GET', 'https://api.open-meteo.com/v1/forecast?latitude=55.71&longitude=37.54&current=temperature_2m&timezone=Europe/Moscow', true);
   xhr.timeout = 10000;
@@ -4133,6 +4145,7 @@ function calculateTotal(items) {
 
 // Step 1: User clicks ОПЛАТИТЬ → collect cart, show payment methods
 function processPayment() {
+  if (document.body.dataset.catalogOnly) return;
   if (terminalCatalogCheckoutCheckInFlight || paymentInProgress) return;
   // Determine which screen is active
   var ticketScreens = ['catalog-tickets', 'tickets', 'alpaka', 'museum', 'skypark'];
@@ -4273,6 +4286,8 @@ function hidePaymentLoader() {
 
 // Step 2a: Pay by card (PAX S300 via INPAS DualConnector)
 function payByCard() {
+  if (document.body.dataset.catalogOnly) return;
+  if (paymentInProgress) return;
   var amountKopecks = pendingCartTotal * 100;
   var orderId = 'VG-' + Date.now().toString(36).toUpperCase();
 
@@ -4292,17 +4307,22 @@ function payByCard() {
     paymentAbortController.abort();
   }, 50000);
 
-  fetch('http://localhost:5050/api/pay', {
+  fetch(document.body.dataset.rehearsal ? '/api/pay' : 'http://localhost:5050/api/pay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal: paymentAbortController.signal,
     body: JSON.stringify({ amount: amountKopecks, order_id: orderId })
   })
-  .then(function(response) { return response.json(); })
+  .then(function(response) {
+    if (response.status >= 500) throw new Error('Payment status unknown');
+    return response.json();
+  })
   .then(function(data) {
     clearTimeout(timeoutId);
     paymentInProgress = false;
-    if (data.success) {
+    if (data.uncertain || typeof data.success !== 'boolean') {
+      showTerminalRegistrationError('Не удалось подтвердить результат оплаты.', orderId);
+    } else if (data.success) {
       lastPaymentRRN = data.rrn || '';
       lastPaymentAuthCode = data.authorization_code || '';
       lastPaymentCardNumber = data.card_number || '';
@@ -4316,13 +4336,7 @@ function payByCard() {
   .catch(function(err) {
     clearTimeout(timeoutId);
     paymentInProgress = false;
-    if (err.name === 'AbortError') {
-      showAlert(t('alerts.payment_timeout'));
-    } else {
-      console.error('[PAY] Error:', err);
-      showAlert(t('alerts.connection_error'));
-    }
-    goBackFromPayment();
+    showTerminalRegistrationError('Связь прервалась. Проверьте результат оплаты у сотрудника.', orderId);
   });
 }
 
@@ -4405,7 +4419,6 @@ function registerTicketsInEskimos(paymentCode, callback) {
     var item = pendingCartItems[i];
     for (var q = 0; q < item.qty; q++) {
       tickets.push({
-        terminal_id: '1',
         category_id: item.categoryId || '1',
         type_id: item.tariffId || '1',
         price: String(item.price),
@@ -4657,6 +4670,11 @@ function completeRentalOrderPayment(paymentMethod) {
 
 // === Receipt (inline on success card) ===
 function showReceiptInline() {
+  if (document.body.dataset.rehearsal) {
+    document.getElementById('success-receipt-question').style.display = 'none';
+    startSuccessCountdown();
+    return;
+  }
   var question = document.getElementById('success-receipt-question');
   var buttons = document.getElementById('success-receipt-buttons');
   var emailForm = document.getElementById('success-receipt-email');

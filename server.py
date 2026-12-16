@@ -19,7 +19,7 @@ def load_env(path='.env'):
     if not os.path.exists(env_path):
         print(f"[ENV] Warning: {env_path} not found, using environment variables")
         return
-    with open(env_path, 'r') as f:
+    with open(env_path, 'r', encoding='utf-8-sig') as f:
         for line in f:
             line = line.strip()
             if not line or line.startswith('#'):
@@ -28,7 +28,8 @@ def load_env(path='.env'):
             os.environ.setdefault(key.strip(), value.strip())
     print(f"[ENV] Loaded from {env_path}")
 
-load_env()
+if os.environ.get('TERMINAL_SKIP_ENV') != '1':
+    load_env()
 
 TERMINAL_NAME = os.environ.get('TERMINAL_NAME', 'term1')
 TERMINAL_CODE = os.environ.get('TERMINAL_CODE', '')
@@ -326,7 +327,9 @@ class TerminalHandler(http.server.SimpleHTTPRequestHandler):
             pdf_bytes = base64.b64decode(pdf_data)
             pdf_path = save_print_pdf(pdf_bytes, data.get('filename'))
 
-            if sys.platform == "win32" and PRINTER_NAME:
+            if sys.platform == "win32":
+                if not PRINTER_NAME:
+                    raise RuntimeError("Default printer unavailable")
                 img_bytes, render_message = render_pdf_first_page_to_png(pdf_bytes)
                 if not img_bytes:
                     raise RuntimeError(render_message)
@@ -418,6 +421,8 @@ class TerminalHandler(http.server.SimpleHTTPRequestHandler):
             data['terminal_code'] = TERMINAL_CODE
             if 'transaction' in data:
                 data['transaction']['terminal_id'] = TERMINAL_ID
+                for ticket in data['transaction'].get('tickets', []):
+                    ticket['terminal_id'] = TERMINAL_ID
 
             payload = json.dumps(data).encode()
 

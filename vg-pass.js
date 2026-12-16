@@ -1,0 +1,248 @@
+'use strict';
+
+// Each section belongs to one CRM button. Do not merge duplicated tariff IDs
+// across sections, or substitute the public website's informational price list.
+const skipass = (() => {
+  let sections = [], full = [], currentDay, currentDate, active = 0, choice, scan, pollTimer, reviewing = false;
+  const days = {weekday:'Будни', weekend:'Выходные', holiday:'Праздники', universal:'Любой день'};
+  const age = {adult:'Взрослый', child:'Детский', universal:'Все возрасты'};
+  const text = s => typeof s === 'string' ? s.trim() : '';
+  const array = a => Array.isArray(a) ? a : [];
+  const label = (map, key) => Object.hasOwn(map,key) ? map[key] : '';
+  const normalize = s => text(s).replace(/(\d\d:\d\d)\s*[-–]\s*(\d\d:\d\d)/g,'$1–$2');
+  const art = item => {
+    const url = text(item.image_url);
+    if (!/^\/cache\/assets\/[a-f0-9]{24}\.(webp|jpe?g|png)$/i.test(url)) return '';
+    const pos = ['top','bottom','left','right'].includes(item.image_position) ? item.image_position : 'center';
+    return '<img src="'+url+'" alt="" style="object-position:'+pos+'">';
+  };
+
+  function show(data, date) {
+    currentDay = dayType(data,date);
+    currentDate = date;
+    const day = currentDay === 'working' ? 'weekday' : currentDay;
+    const buttons = array(data.catalog_config?.buttons).filter(b => b?.type === 'skipass_topups' && b.enabled !== false);
+    full = data.skipass_topup_section_enabled === false ? [] : buttons.flatMap(button =>
+      array(button.sections).map(section => ({
+        title:[buttons.length > 1 ? text(button.title) : '', text(section.title)].filter(Boolean).join(' · '),
+        description:text(button.description),
+        groups:array(section.groups).map(group => ({
+          title:text(group.title),
+          items:array(group.items).filter(i => i && text(i.name) && i.id && Number.isSafeInteger(i.price) && i.price >= 0)
+        })).filter(group => group.items.length)
+      })).filter(section => section.groups.length)
+    );
+    sections = full.map(section=>({...section, groups:section.groups.map(group=>({...group,
+      items:group.items.filter(i=>i.age==='adult' && (i.day_type==='universal' || (day && i.day_type===day)))
+    })).filter(group=>group.items.length)})).filter(s=>s.groups.length);
+    active = 0;
+    if (!full.length) {
+      inside.innerHTML = title('Скипасс')+'<div class="stack">'+photo('skipass')+'<h2>'+
+        (data.unavailable || data.error ? 'Не удалось загрузить тарифы' : 'Нет доступных тарифов')+
+        '</h2><p>Попробуйте ещё раз или обратитесь в кассу курорта.</p><button class="primary" data-action="pass">Попробовать ещё раз</button></div>';
+      return;
+    }
+    list();
+  }
+
+  function audience(item, group) {
+    const name = label(age,item.age);
+    if ((item.age==='adult' && /^взрослые$/i.test(group.title)) ||
+        (item.age==='child' && /^детские$/i.test(group.title))) return '';
+    return name;
+  }
+
+  function tariff(item,g,i) {
+    const name = normalize(item.name);
+    const match = name.match(/^(.+?)\s*\((\d\d:\d\d–\d\d:\d\d)\)$/);
+    const subtitle = [label(days,item.day_type),match?.[2],audience(item, sections[active].groups[g])].filter(Boolean);
+    return '<button class="passTariff" data-pass="select" data-group="'+g+'" data-item="'+i+'">'+art(item)+
+      '<span><strong>'+esc(match?.[1] || name)+'</strong><small>'+esc(subtitle.join(' · '))+'</small>'+
+      (text(item.description)?'<small>'+esc(text(item.description))+'</small>':'')+
+      '</span><strong>'+rub(item.price)+'</strong><b>'+icon('chevron-right')+'</b></button>';
+  }
+
+  function render(content, actions) {
+    const body = '<div class="passContent">'+content+'</div><div class="passActions">'+actions+'</div>';
+    inside.innerHTML = '<div class="passPage">'+body+'</div>';
+    inside.scrollTop = 0;
+    lucide.createIcons();
+  }
+
+  function list() {
+    stop();
+    choice = null;
+    const section = sections[active];
+    const tabs = sections.length > 1 ? '<div class="passCategories">'+sections.map((s,i) =>
+      '<button data-pass="category" data-item="'+i+'" aria-pressed="'+(active===i)+'">'+esc(s.title || 'Категория '+(i+1))+'</button>').join('')+'</div>' : '';
+    const cards = section ?
+      (sections.length===1 && section.title && section.title !== 'Тарифы' ? '<h2>'+esc(section.title)+'</h2>' : '')+
+      (section.description ? '<p class="subtle">'+esc(section.description)+'</p>' : '')+
+      '<div class="passGroups">'+section.groups.map((group,g) =>
+        '<section>'+(group.title ? '<h2>'+esc(group.title)+'</h2>' : '')+
+        group.items.map((item,i) => tariff(item,g,i)).join('')+'</section>').join('')+'</div>' :
+      '<p class="pane">На сегодня нет доступных взрослых тарифов. Обратитесь в кассу курорта.</p>';
+    render('<div class="passBanner"><h1>Скипасс</h1><p>Выберите тариф</p></div>'+
+      '<div class="dayStrip">'+icon('calendar-days')+'<strong>Сегодня, '+dateText(currentDate)+'</strong><span>'+
+      (dayNames[currentDay] || 'Нет данных календаря')+'</span></div>'+tabs+cards,
+      '<button class="passSecondary" data-pass="all">'+icon('list')+'Все тарифы'+icon('chevron-right')+'</button>'+
+      '<button class="passSecondary" data-action="storage">'+icon('lock-keyhole')+'Пополнение локеров'+icon('chevron-right')+'</button>');
+  }
+
+  function allPasses() {
+    const groups = full.map(section => '<section class="stack">'+
+      (section.title && section.title!=='Тарифы' ? '<h2>'+esc(section.title)+'</h2>' : '')+
+      section.groups.map(group => (group.title ? '<h3>'+esc(group.title)+'</h3>' : '')+
+        table({headers:['Тариф','Дни','Стоимость'], rows:group.items.map(i=>[
+          [normalize(i.name),audience(i,group)].filter(Boolean).join(' · '),
+          label(days,i.day_type) || '—',rub(i.price)
+        ])})).join('')+'</section>').join('');
+    modal('Все тарифы на скипассы','<div class="stack passMatrix"><p>На терминале можно выбрать взрослый тариф на сегодня. Детские тарифы оформляются в кассе.</p>'+
+      groups+'<button class="primary" data-action="close">Вернуться к выбору</button></div>');
+  }
+
+  function summary() {
+    const {item, group} = choice;
+    if (choice.storage) return '<div class="passChoice"><h2>Пополнение локеров</h2><b>'+rub(item.price)+'</b></div>';
+    const category = sections[active].title;
+    const info = [category === 'Тарифы' ? '' : category, group.title, audience(item,group), label(days,item.day_type)].filter(Boolean);
+    return '<div class="passChoice"><div><p class="subtle">'+esc(info.join(' · '))+'</p>'+
+      '<h2>'+esc(normalize(item.name))+'</h2></div><b>'+rub(item.price)+'</b></div>';
+  }
+
+  function topup(amount) {
+    choice = {storage:true, item:{price:amount}};
+    begin();
+  }
+
+  function reader(action, token) {
+    return get('/api/vg/reader', {method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({action,token}), signal:AbortSignal.timeout(4500)});
+  }
+
+  function stop() {
+    clearTimeout(pollTimer);
+    if (scan) reader('cancel',scan);
+    scan = null;
+  }
+
+  function leave() {
+    stop();
+    sections = [];
+    full = [];
+    choice = null;
+    reviewing = false;
+  }
+
+  function message(state) {
+    const statuses = {
+      opening:['loader','Подключаем считыватель…','Подождите, пока считыватель будет готов.'],
+      waiting:['nfc','Приложите скипасс','Поднесите карту курорта к считывателю и удерживайте до подтверждения. Банковская карта сейчас не нужна.'],
+      invalid:['circle-alert','Карту не удалось считать','Уберите карту и приложите один скипасс ещё раз.'],
+      unavailable:['unplug','Считыватель недоступен','Повторите попытку или обратитесь в кассу курорта.']
+    };
+    const [image,heading,detail] = statuses[state] || statuses.unavailable;
+    const retry = state==='opening' || state==='waiting' ? '' :
+      '<button class="primary" data-pass="retry">'+icon('refresh-cw')+'Попробовать ещё раз</button>';
+    $('#scanBox').innerHTML = '<div class="scanState">'+icon(image)+'<h2>'+heading+'</h2><p>'+detail+'</p></div>'+retry;
+    lucide.createIcons();
+  }
+
+  function begin() {
+    stop();
+    const token = scan = crypto.randomUUID();
+    activity();
+    const change = '<button class="passSecondary" data-pass="list">'+icon('chevron-left')+
+      (choice.storage?'Изменить сумму':'Изменить тариф')+'</button>';
+    render(title(choice.storage ? 'Хранение' : 'Пополнение скипасса')+summary()+
+      '<div id="scanBox" class="stack" aria-live="polite"></div>', change);
+    message('opening');
+    let waiting = false;
+    async function check(action) {
+      const result = await reader(action, token);
+      if (scan !== token) return;
+      const state = result.state;
+      if (state === 'opening' || state === 'waiting') {
+        if (!waiting && state === 'waiting') {
+          waiting = true;
+          message('waiting');
+        }
+        pollTimer = setTimeout(()=>check('poll'),350);
+        return;
+      }
+      if (state === 'expired' || state === 'timeout') {
+        // Resume after the page was suspended or the local service restarted.
+        pollTimer = setTimeout(begin,500);
+        return;
+      }
+      stop();
+      activity();
+      if (state === 'read' && typeof result.card_number === 'string' &&
+          [8,10,14,16,20].includes(result.card_number.length) && /^[0-9A-F]+$/.test(result.card_number)) {
+        review(result.card_number);
+      } else {
+        message(state === 'read' ? 'invalid' : state);
+      }
+    }
+    check('start');
+  }
+
+  function review(number) {
+    const {item,storage} = choice;
+    reviewing = true;
+    $('#scanBox').replaceChildren();
+    $('.passActions').replaceChildren();
+    const service = storage ? 'Пополнение локеров' : normalize(item.name);
+    const detail = storage ? '' : [label(days,item.day_type),label(age,item.age)].filter(Boolean).join(' · ');
+    modal('Проверьте заказ',
+      '<div class="orderReview"><dl>'+
+      '<div><dt>'+icon('credit-card')+'Номер карты</dt><dd class="orderCard">'+esc(number)+'</dd></div>'+
+      '<div><dt>'+icon(storage?'lock-keyhole':'ticket')+(storage?'Услуга':'Тариф')+'</dt>'+
+      '<dd>'+esc(service)+(detail?'<small>'+esc(detail)+'</small>':'')+'</dd></div>'+
+      '<div class="orderTotal"><dt>К оплате</dt><dd>'+rub(item.price)+'</dd></div></dl>'+
+      '<div class="orderActions"><button class="passSecondary" data-pass="back">'+icon('chevron-left')+'Назад</button>'+
+      '<button class="primary action" data-pass="pay">'+icon('credit-card')+'Оплатить</button></div></div>', false);
+  }
+
+  function back() {
+    stop();
+    reviewing = false;
+    dialog.close();
+    dialog.replaceChildren();
+    activity();
+    if (choice.storage) openView('storage',choice.item.price);
+    else list();
+  }
+
+  function payment() {
+    if (!reviewing || !choice || !dialog.open || !$('.orderReview')) return;
+    if (kioskPayment.start({kind:choice.storage?'wallet':'skipass', card_number:$('.orderCard').textContent,
+      amount:choice.item.price, ...(choice.storage?{}:{tariff_id:Number(choice.item.id)})})) {
+      reviewing=false;
+      return;
+    }
+    paymentNotice(choice.storage?'Пополнение локеров':'Оплата скипасса',summary(),'Скипасс не пополнен.');
+  }
+
+  dialog.addEventListener('close', () => {
+    if (reviewing && !dialog.open) back();
+  });
+
+  document.addEventListener('click', event => {
+    const button = event.target.closest('button[data-pass]');
+    if (!button || !['pass','storage'].includes(screenName)) return;
+    const {pass,group,item} = button.dataset;
+    if (pass === 'all') return allPasses();
+    if (pass === 'category') { active = Number(item); list(); }
+    if (pass === 'select') {
+      const g = sections[active].groups[group];
+      choice = {group:g,item:g.items[item]};
+      begin();
+    }
+    if (pass === 'back' || pass === 'list') return back();
+    if (pass === 'retry') begin();
+    if (pass === 'pay') payment();
+    if (pass === 'close') dialog.close();
+  });
+  return {show,leave,topup,waiting:()=>!!scan};
+})();

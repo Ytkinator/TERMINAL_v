@@ -1,0 +1,158 @@
+"""Private payment bridge for the VG browser. No bank credentials or outcomes from JS."""
+from contextlib import closing
+import hashlib
+import hmac
+import re
+import sqlite3
+import threading
+import urllib.error
+import uuid
+
+import vg_sync
+
+QR = re.compile(r'https://vg-admin\.eskimos\.ski/api/v1/terminal-checkout#[1-9][0-9]{0,17}\.[a-f0-9]{64}')
+STATES = {'ready', 'pending', 'processing', 'review', 'fulfilled', 'cancelled', 'failed', 'expired'}
+FIELDS = {'skipass': {'card_number', 'tariff_id'}, 'wallet': {'card_number'},
+          'rent': {'pickup_date', 'duration_minutes', 'selection'}}
+
+
+def profile(view, checkout):
+    """The persisted catalog never grants the local process extra capabilities."""
+    if 'catalog' not in view:
+        return view
+    catalog = view['catalog']
+    data = dict(catalog['data'])
+    if (not checkout or catalog['stale'] or
+            not checkout.permitted(data.get('payment_mode'), data.get('payment_provider'))):
+        data.update(payment_mode='disabled', payment_provider=None)
+    return {**view, 'catalog': {**catalog, 'data': data}}
+
+
+class Checkout:
+    def __init__(self, server, bank=None, journal=None, signing_key=None):
+        self.api = vg_sync.terminal_api(server) + 'checkout/'
+        self.credentials = {'X-Terminal-Key': server.TERMINAL_CODE}
+        self.bank = bank
+        self.journal = journal
+        self.signing_key = signing_key
+        self.lock = threading.Lock()
+        if bank:
+            if not signing_key or len(signing_key) < 32:
+                raise ValueError('Missing pinpad signing key')
+            with closing(sqlite3.connect(journal)) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS operations (request TEXT PRIMARY KEY, '
+                           'outcome TEXT, reference TEXT, reported INTEGER DEFAULT 0)')
+
+    def permitted(self, mode, provider):
+        return ((mode == 'qr' and provider in ('tinkoff', 'yookassa')) or
+                (mode == 'acquiring' and self.bank is not None and provider is None))
+
+    def remote(self, action, data):
+        headers = self.credentials.copy()
+        if action == 'acquiring' or data.get('mode') == 'acquiring':
+            fields = ('start', str(data['amount'])) if action == 'start' else (data['outcome'], data.get('reference') or '')
+            message = '|'.join([headers['X-Terminal-Key'], data['request_id'], *fields])
+            headers['X-Pinpad-Signature'] = hmac.new(self.signing_key.encode(), message.encode(),
+                                                     hashlib.sha256).hexdigest()
+        result = vg_sync.post(self.api + action, data, headers)
+        if result.get('state') not in STATES or type(result.get('amount')) is not int:
+            raise ValueError('Invalid checkout response')
+        if result.get('mode') == 'qr' and result['state'] == 'ready':
+            if not QR.fullmatch(result['url']):
+                raise ValueError('Invalid checkout link')
+        else:
+            result.pop('url', None)
+        return {key: result[key] for key in ('state', 'amount', 'provider', 'mode', 'remaining', 'reference', 'url')
+                if key in result}
+
+    def request(self, action, data):
+        try:
+            if not isinstance(data, dict) or str(uuid.UUID(str(data['request_id']))) != data['request_id']:
+                raise ValueError()
+            if action == 'status' and set(data) <= {'request_id', 'cancel'}:
+                if self.bank:
+                    result = self.reconcile(data['request_id'])
+                    if result:
+                        return result
+                return self.remote(action, data)
+            if (action != 'start' or not self.permitted(data['mode'], data.get('provider')) or
+                    type(data['amount']) is not int or data['amount'] <= 0 or
+                    set(data) - {'request_id', 'kind', 'mode', 'provider', 'amount'} != FIELDS[data['kind']]):
+                raise ValueError()
+            if data['mode'] == 'acquiring':
+                if data['kind'] == 'rent':
+                    return {'state': 'unavailable'}
+                if not self.lock.acquire(False):
+                    return {'state': 'review'}
+                try:
+                    return self.purchase(data)
+                finally:
+                    self.lock.release()
+            return self.start(data)
+        except urllib.error.HTTPError as error:
+            return {'state': {409: 'conflict', 422: 'changed', 410: 'expired'}.get(error.code, 'unavailable')}
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error):
+            return {'state': 'unavailable'}
+
+    def start(self, data):
+        result = self.remote('start', data)
+        if any(result.get(key) != data.get(key) for key in ('mode', 'provider', 'amount')):
+            raise ValueError('Quote changed')
+        return result
+
+    def purchase(self, data):
+        request = data['request_id']
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM operations WHERE reported=0 OR outcome='uncertain'").fetchone():
+                return {'state': 'review'}
+            if db.execute('SELECT 1 FROM operations WHERE request=?', (request,)).fetchone():
+                return self.remote('status', {'request_id': request})
+            quote = self.start(data)
+            if quote['state'] != 'ready' or quote['remaining'] <= 0:
+                return quote
+            # A crash at any point past this commit requires reconciliation, never another debit.
+            db.execute("INSERT INTO operations (request,outcome) VALUES (?, 'uncertain')", (request,))
+        outcome, reference = self.debit(data['amount'] * 100)
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute('UPDATE operations SET outcome=?,reference=? WHERE request=?', (outcome, reference, request))
+        return self.report(request, outcome, reference)
+
+    def debit(self, minor):
+        bank = self.bank
+        try:
+            xml = bank.build_xml(bank.OP_PURCHASE, amount=minor, timeout_sec=bank.DC_TIMEOUT)
+            reply = bank.parse_response(bank.send_to_dc(xml, timeout=bank.DC_TIMEOUT))
+            if (reply.get(bank.F_TERMINAL, '').strip() == bank.TERMINAL_ID and
+                    reply.get(bank.F_OPERATION, '').strip() == bank.OP_PURCHASE and
+                    reply.get(bank.F_CURRENCY, '').strip() == '643' and int(reply.get(bank.F_AMOUNT, 0)) == minor):
+                ref = reply.get(bank.F_RRN, '').strip()
+                if bank.is_success(reply) and re.fullmatch('[A-Za-z0-9_-]{6,48}', ref):
+                    return 'approved', ref
+                if reply.get(bank.F_RESPONSE, '').strip() == '05' and 'errorcode' not in reply:
+                    return 'declined', None
+        except (OSError, RuntimeError, TypeError, ValueError, AttributeError):
+            pass
+        return 'uncertain', None
+
+    def report(self, request, outcome, reference):
+        try:
+            result = self.remote('acquiring', {'request_id': request, 'outcome': outcome, 'reference': reference})
+        except urllib.error.HTTPError:
+            # Even 409/422 here is after a possible debit. Never suggest a new purchase.
+            return {'state': 'unavailable'}
+        if result.get('mode') != 'acquiring' or result['state'] not in {
+                'approved': {'processing', 'fulfilled', 'review'},
+                'declined': {'cancelled'}, 'uncertain': {'review'}}[outcome]:
+            return {'state': 'review'}
+        with closing(sqlite3.connect(self.journal)) as db, db:
+            db.execute('UPDATE operations SET reported=1 WHERE request=?', (request,))
+        return result
+
+    def reconcile(self, request):
+        # A retry may only forward an existing bank result.
+        with self.lock, closing(sqlite3.connect(self.journal)) as db:
+            row = db.execute('SELECT outcome,reference FROM operations WHERE request=? AND reported=0',
+                             (request,)).fetchone()
+            if row:
+                return self.report(request, *row)

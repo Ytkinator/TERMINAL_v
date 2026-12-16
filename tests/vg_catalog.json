@@ -1,0 +1,25 @@
+{
+  "terminal_name": "ВГ · ТЕСТ",
+  "ticket_section_enabled": true,
+  "rental_section_enabled": false,
+  "rental_create_enabled": false,
+  "rental_payment_enabled": false,
+  "skipass_topup_section_enabled": false,
+  "visit_section_enabled": false,
+  "instructor_service_enabled": false,
+  "group_lessons_enabled": false,
+  "individual_lessons_enabled": false,
+  "carousel_enabled": false,
+  "categories": [],
+  "catalog_config": {
+    "folders": [],
+    "buttons": [{
+      "type": "tickets", "code": "test", "title": "Проверка билетов",
+      "image_url": "images/main_screen/kanatnaya_doroga.jpeg",
+      "sections": [{"title": "Тест", "groups": [{"title": "Без списания", "items": [{
+        "name": "Тестовый билет", "id": 101, "category_id": 1,
+        "price": 100, "day_type": "universal", "age": "adult"
+      }]}]}]
+    }]
+  }
+}
