@@ -147,7 +147,7 @@ class Kiosk(LocalOnly, server.TerminalHandler):
 
     def do_POST(self):
         if getattr(self.server, 'catalog_only', False):
-            if self.path in ('/api/vg/checkout/start', '/api/vg/checkout/status') and getattr(self.server, 'checkout', None):
+            if self.path in ('/api/vg/checkout/start', '/api/vg/checkout/preview', '/api/vg/checkout/status') and getattr(self.server, 'checkout', None):
                 try:
                     size = int(self.headers.get('Content-Length', 0))
                     if not 0 < size <= 8192 or self.headers.get_content_type() != 'application/json':
@@ -167,7 +167,11 @@ class Kiosk(LocalOnly, server.TerminalHandler):
                         return self.send_error(400)
                 except (ValueError, KeyError, TypeError):
                     return self.send_error(400)
-                return self.reply(self.server.reader.request(action, token))
+                result = self.server.reader.request(action, token)
+                checkout = getattr(self.server, 'checkout', None)
+                if checkout and result.get('state') == 'read':
+                    result = {**result, 'scan_id': checkout.remember(result['card_number'])}
+                return self.reply(result)
             if self.path != '/api/categories':
                 return self.send_error(403)
             return self._handle_api_proxy()

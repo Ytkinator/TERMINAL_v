@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 import uuid
 
@@ -37,12 +38,34 @@ class Checkout:
         self.journal = journal
         self.signing_key = signing_key
         self.lock = threading.Lock()
+        self.scan_lock = threading.Lock()
+        self.scan = self.proposal = None
         if bank:
             if not signing_key or len(signing_key) < 32:
                 raise ValueError('Missing pinpad signing key')
             with closing(sqlite3.connect(journal)) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS operations (request TEXT PRIMARY KEY, '
                            'outcome TEXT, reference TEXT, reported INTEGER DEFAULT 0)')
+
+    def remember(self, card):
+        with self.scan_lock:
+            token = str(uuid.uuid4())
+            self.scan = (token, card, time.monotonic() + 100)
+            self.proposal = None
+            return token
+
+    def preview(self, data, token):
+        with self.scan_lock:
+            scan = self.scan
+            if not scan or scan[:2] != (token, data['card_number']) or scan[2] <= time.monotonic():
+                raise ValueError()
+        result = self.remote('preview', data)
+        if result['state'] == 'renewal':
+            with self.scan_lock:
+                if self.scan != scan:
+                    raise ValueError()
+                self.proposal = (data.copy(), result['offer'])
+        return result
 
     def permitted(self, mode, provider):
         return ((mode == 'qr' and provider in ('tinkoff', 'yookassa')) or
@@ -51,11 +74,18 @@ class Checkout:
     def remote(self, action, data):
         headers = self.credentials.copy()
         if action == 'acquiring' or data.get('mode') == 'acquiring':
-            fields = ('start', str(data['amount'])) if action == 'start' else (data['outcome'], data.get('reference') or '')
+            fields = ('start', str(data['amount'])) if action in ('start', 'preview') else (data['outcome'], data.get('reference') or '')
             message = '|'.join([headers['X-Terminal-Key'], data['request_id'], *fields])
             headers['X-Pinpad-Signature'] = hmac.new(self.signing_key.encode(), message.encode(),
                                                      hashlib.sha256).hexdigest()
         result = vg_sync.post(self.api + action, data, headers)
+        if action == 'preview':
+            if result.get('state') == 'unchanged':
+                return {'state': 'unchanged'}
+            if (result.get('state') == 'renewal' and re.fullmatch(r'\d{10}\.[0-9a-f]{64}', result.get('offer', ''))
+                    and re.fullmatch(r'\d{4}-\d{2}-\d{2}', result.get('until', ''))):
+                return {key: result[key] for key in ('state', 'offer', 'until')}
+            raise ValueError()
         if result.get('state') not in STATES or type(result.get('amount')) is not int:
             raise ValueError('Invalid checkout response')
         if result.get('mode') == 'qr' and result['state'] == 'ready':
@@ -76,10 +106,21 @@ class Checkout:
                     if result:
                         return result
                 return self.remote(action, data)
-            if (action != 'start' or not self.permitted(data['mode'], data.get('provider')) or
+            data = data.copy()
+            scan = data.pop('scan_id', None) if action == 'preview' else None
+            offer = data.pop('offer', None) if action == 'start' else None
+            if (action not in ('start', 'preview') or not self.permitted(data['mode'], data.get('provider')) or
                     type(data['amount']) is not int or data['amount'] <= 0 or
                     set(data) - {'request_id', 'kind', 'mode', 'provider', 'amount'} != FIELDS[data['kind']]):
                 raise ValueError()
+            if action == 'preview':
+                return self.preview(data, scan)
+            if offer is not None:
+                with self.scan_lock:
+                    if not self.scan or self.scan[2] <= time.monotonic() or self.proposal != (data, offer):
+                        raise ValueError()
+                    self.scan = self.proposal = None
+                data['offer'] = offer
             if data['mode'] == 'acquiring':
                 if data['kind'] == 'rent':
                     return {'state': 'unavailable'}
@@ -91,7 +132,7 @@ class Checkout:
                     self.lock.release()
             return self.start(data)
         except urllib.error.HTTPError as error:
-            if error.code == 422 and action == 'start' and data.get('kind') == 'wallet':
+            if error.code == 422 and action in ('start', 'preview') and data.get('kind') in ('wallet', 'skipass'):
                 # Pass only the documented refusal, never provider text or card data.
                 try:
                     refusal = json.loads(error.read(4096))

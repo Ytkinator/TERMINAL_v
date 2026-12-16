@@ -347,3 +347,14 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
  .checkoutQR{grid-column:1;grid-row:1/5}
  .checkout:has(.checkoutQR)>:not(.checkoutQR){grid-column:2}
 }
+
+.orderReview dl>.renewalLine{grid-template-columns:1fr auto;align-items:center;padding:.85rem 1rem;border-radius:.9rem;background:#e6f7ee;color:#006544}
+.orderReview .renewalLine dt,.orderReview .renewalLine svg{color:inherit}
+.orderReview .renewalLine dd{font-size:.98rem}
+.orderReview .renewalNote{font-size:.9rem;color:#486587;line-height:1.35;margin:.85rem 0 0}
+.orderReview:has(.renewalLine) .orderActions{grid-template-columns:1fr 1.8fr;gap:.55rem;margin-top:1rem}
+.orderReview:has(.renewalLine) .orderActions button{font-size:1rem;padding-inline:.65rem}
+@media (orientation:landscape) and (max-height:900px){
+  dialog:has(.renewalLine){padding-block:1rem}
+  .orderReview:has(.renewalLine) dl{gap:.52rem}
+}

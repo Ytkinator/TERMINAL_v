@@ -75,7 +75,7 @@ class PaymentTests(unittest.TestCase):
             self.assertEqual(service.request('start', data)['state'], 'unavailable')
         self.dc.assert_not_called()
 
-    def test_only_confirmed_wallet_expiry_is_forwarded_before_payment(self):
+    def test_only_confirmed_card_expiry_is_forwarded_before_payment(self):
         service = Checkout(SERVER)
         data = dict(self.data, mode='qr', provider='tinkoff')
         expired = b'{"state":"changed","reason":"card_expired","details":"private"}'
@@ -87,7 +87,23 @@ class PaymentTests(unittest.TestCase):
             with patch('vg_sync.post', side_effect=urllib.error.HTTPError('test', 422, '', {}, io.BytesIO(body))):
                 self.assertEqual(service.request('start', data), expected)
         with patch('vg_sync.post', side_effect=urllib.error.HTTPError('test', 422, '', {}, io.BytesIO(expired))):
-            self.assertEqual(service.request('start', dict(data, kind='skipass', tariff_id=26)), {'state': 'changed'})
+            self.assertEqual(service.request('start', dict(data, kind='skipass', tariff_id=26)), {'state': 'changed', 'reason': 'card_expired'})
+        self.dc.assert_not_called()
+
+    def test_renewal_needs_fresh_reader_and_matching_preview(self):
+        service = Checkout(SERVER)
+        data = dict(self.data, mode='qr', provider='tinkoff')
+        offer = '1799000000.' + 'a' * 64
+        reply = {'state': 'renewal', 'offer': offer, 'until': '2027-12-15'}
+        token = service.remember(data['card_number'])
+        with patch('vg_sync.post', return_value=reply) as remote:
+            self.assertEqual(service.request('preview', dict(data, scan_id='fake'))['state'], 'unavailable')
+            remote.assert_not_called()
+            self.assertEqual(service.request('preview', dict(data, scan_id=token)), reply)
+            self.assertEqual(service.request('start', dict(data, offer=offer, amount=data['amount']+1))['state'], 'unavailable')
+            service.remember(data['card_number'])
+            self.assertEqual(service.request('start', dict(data, offer=offer))['state'], 'unavailable')
+            self.assertEqual(remote.call_count, 1)
         self.dc.assert_not_called()
 
     def test_browser_cannot_report_success_or_override_credentials(self):

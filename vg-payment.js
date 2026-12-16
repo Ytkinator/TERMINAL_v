@@ -109,6 +109,7 @@ const kioskPayment = (() => {
       return wait(session);
     }
     session.errors=0;
+    if (state==='changed' && previous==='starting' && result.reason==='card_expired') return finish(session,'card_expired');
     if (state==='changed' && previous==='starting' && session.kind==='wallet') {
       return finish(session,result.reason==='card_expired'?'card_expired':'wallet_rejected');
     }
@@ -135,16 +136,30 @@ const kioskPayment = (() => {
     if (session.phase!=='cancelling') wait(session);
   }
 
+  async function preview(item, scan_id) {
+    const data=snapshot.catalog?.data;
+    const mode=data?.payment_mode, provider=data?.payment_provider??null;
+    if (!scan_id || !['qr','acquiring'].includes(mode)) return {state:'unchanged'};
+    const basket={...item,request_id:crypto.randomUUID(),mode,provider};
+    const result=await send('preview',{...basket,scan_id});
+    if (result.state==='renewal' && /^\d{4}-\d{2}-\d{2}$/.test(result.until) && result.offer) {
+      return {...result, basket:{...basket,offer:result.offer}};
+    }
+    return result.state==='renewal'?{state:'unavailable'}:result;
+  }
+
   function start(item) {
     if (current) return true;
     const data=snapshot.catalog?.data;
     const mode=data?.payment_mode, provider=data?.payment_provider??null;
     if (snapshot.catalog?.stale || !(mode==='qr' && Object.hasOwn(providers,provider) ||
       mode==='acquiring' && provider===null && item.kind!=='rent')) return false;
-    const session=current={id:crypto.randomUUID(),kind:item.kind,amount:item.amount,mode,provider,
+    if (item.offer && (item.mode!==mode || item.provider!==provider)) return false;
+    const session=current={id:item.request_id||crypto.randomUUID(),kind:item.kind,amount:item.amount,mode,provider,
       phase:'starting',deadline:Date.now()+300000,version:0,errors:0};
     activity();
-    if (mode==='qr') notice(session,'Готовим QR-код','qr-code','Проверяем стоимость заказа…');
+    if (item.offer) notice(session,'Продлеваем скипасс','loader','Проверяем новый срок действия карты…');
+    else if (mode==='qr') notice(session,'Готовим QR-код','qr-code','Проверяем стоимость заказа…');
     else notice(session,'Оплата картой','credit-card','Следуйте инструкциям на банковском терминале.');
     send('start',{...item,request_id:session.id,mode,provider},mode==='qr'?16000:80000)
       .then(result=>{ if(current===session) update(session,result); });
@@ -158,5 +173,5 @@ const kioskPayment = (() => {
     if (e.target.closest('[data-checkout="cancel"]')) cancel(current);
   });
   document.addEventListener('cancel',e=>{ if (current) e.preventDefault(); },true);
-  return {start,leave,busy:()=>!!current && current.phase!=='end'};
+  return {preview,start,leave,busy:()=>!!current && current.phase!=='end'};
 })();

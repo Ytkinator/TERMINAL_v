@@ -3,6 +3,7 @@
 // Each section belongs to one CRM button. Do not merge duplicated tariff IDs
 // across sections, or substitute the public website's informational price list.
 const skipass = (() => {
+  let order;
   let sections = [], full = [], currentDay, currentDate, active = 0, choice, scan, pollTimer, reviewing = false;
   const days = {weekday:'Будни', weekend:'Выходные', holiday:'Праздники', universal:'Любой день'};
   const age = {adult:'Взрослый', child:'Детский', universal:'Все возрасты'};
@@ -127,6 +128,7 @@ const skipass = (() => {
   }
 
   function leave() {
+    order = null;
     stop();
     sections = [];
     full = [];
@@ -179,7 +181,7 @@ const skipass = (() => {
       activity();
       if (state === 'read' && typeof result.card_number === 'string' &&
           [8,10,14,16,20].includes(result.card_number.length) && /^[0-9A-F]+$/.test(result.card_number)) {
-        review(result.card_number);
+        review(result.card_number,result.scan_id);
       } else {
         message(state === 'read' ? 'invalid' : state);
       }
@@ -187,24 +189,47 @@ const skipass = (() => {
     check('start');
   }
 
-  function review(number) {
+  async function review(number,scanId) {
     const {item,storage} = choice;
     reviewing = true;
     $('#scanBox').replaceChildren();
     $('.passActions').replaceChildren();
     const service = storage ? 'Пополнение локеров' : normalize(item.name);
     const detail = storage ? '' : [label(days,item.day_type),label(age,item.age)].filter(Boolean).join(' · ');
+    const itemData={kind:storage?'wallet':'skipass',card_number:number,amount:item.price,
+      ...(storage?{}:{tariff_id:Number(item.id)})};
+    order=null;
+    const original=choice;
+    if (scanId) {
+      modal('Проверяем скипасс','<div class="orderReview"><p role="status">Уточняем срок действия карты…</p>'+
+        '<button class="passSecondary" data-pass="back">Назад</button></div>',false);
+    }
+    const result=scanId?await kioskPayment.preview(itemData,scanId).catch(()=>({state:'unavailable'})):{state:'unchanged'};
+    if (!reviewing || original!==choice || (scanId && !dialog.open)) return;
+    if (!['renewal','unchanged'].includes(result.state)) {
+      const expired=result.reason==='card_expired';
+      modal(expired?'Срок действия скипасса истёк':'Не удалось проверить скипасс',
+        '<div class="orderReview"><p>'+(expired?'Для продления этой карты обратитесь в кассу.':'Повторите попытку или обратитесь в кассу.')+
+        ' Деньги не списаны.</p><button class="passSecondary" data-pass="back">'+(storage?'К выбору суммы':'К тарифам')+'</button></div>',false);
+      return;
+    }
+    const renew=result.state==='renewal';
+    order=result.basket||itemData;
+    const renewal=renew?'<div class="renewalLine"><dt>'+icon('calendar-check')+'Продление до '+esc(result.until.split('-').reverse().join('.'))+
+      '</dt><dd>Бесплатно</dd></div>':'';
     modal('Проверьте заказ',
       '<div class="orderReview"><dl>'+
       '<div><dt>'+icon('credit-card')+'Номер карты</dt><dd class="orderCard">'+esc(number)+'</dd></div>'+
       '<div><dt>'+icon(storage?'lock-keyhole':'ticket')+(storage?'Услуга':'Тариф')+'</dt>'+
       '<dd>'+esc(service)+(detail?'<small>'+esc(detail)+'</small>':'')+'</dd></div>'+
-      '<div class="orderTotal"><dt>К оплате</dt><dd>'+rub(item.price)+'</dd></div></dl>'+
+      renewal+'<div class="orderTotal"><dt>К оплате</dt><dd>'+rub(item.price)+'</dd></div></dl>'+
+      (renew?'<p class="renewalNote">Срок действия карты истёк. Продление сохранится, даже если вы отмените оплату.</p>':'')+
       '<div class="orderActions"><button class="passSecondary" data-pass="back">'+icon('chevron-left')+'Назад</button>'+
-      '<button class="primary action" data-pass="pay">'+icon('credit-card')+'Оплатить</button></div></div>', false);
+      '<button class="primary action" data-pass="pay">'+(renew?'Продлить и оплатить':icon('credit-card')+'Оплатить')+'</button></div></div>', false);
   }
 
   function back() {
+    order = null;
     stop();
     reviewing = false;
     dialog.close();
@@ -216,8 +241,9 @@ const skipass = (() => {
 
   function payment() {
     if (!reviewing || !choice || !dialog.open || !$('.orderReview')) return;
-    if (kioskPayment.start({kind:choice.storage?'wallet':'skipass', card_number:$('.orderCard').textContent,
-      amount:choice.item.price, ...(choice.storage?{}:{tariff_id:Number(choice.item.id)})})) {
+    if (!order) return;
+    if (kioskPayment.start(order)) {
+      order=null;
       reviewing=false;
       return;
     }
