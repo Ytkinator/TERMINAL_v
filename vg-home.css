@@ -352,9 +352,12 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
 .orderReview .renewalLine dt,.orderReview .renewalLine svg{color:inherit}
 .orderReview .renewalLine dd{font-size:.98rem}
 .orderReview .renewalNote{font-size:.9rem;color:#486587;line-height:1.35;margin:.85rem 0 0}
-.orderReview:has(.renewalLine) .orderActions{grid-template-columns:1fr 1.8fr;gap:.55rem;margin-top:1rem}
-.orderReview:has(.renewalLine) .orderActions button{font-size:1rem;padding-inline:.65rem}
+.orderReview:has(.renewalLine,.ruleChangeLine) .orderActions{grid-template-columns:1fr 1.8fr;gap:.55rem;margin-top:1rem}
+.orderReview:has(.renewalLine,.ruleChangeLine) .orderActions button{font-size:1rem;padding-inline:.65rem}
 @media (orientation:landscape) and (max-height:900px){
-  dialog:has(.renewalLine){padding-block:1rem}
-  .orderReview:has(.renewalLine) dl{gap:.52rem}
+  dialog:has(.renewalLine,.ruleChangeLine){padding-block:1rem}
+  .orderReview:has(.renewalLine,.ruleChangeLine) dl{gap:.52rem}
 }
+
+.orderReview dl>.ruleChangeLine{padding:.75rem 1rem;border-radius:.9rem;background:#eef5ff;color:#12366d}
+.orderReview .ruleChangeLine dd{font-size:1.04rem;overflow-wrap:anywhere}

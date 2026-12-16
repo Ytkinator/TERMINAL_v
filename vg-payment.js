@@ -142,10 +142,10 @@ const kioskPayment = (() => {
     if (!scan_id || !['qr','acquiring'].includes(mode)) return {state:'unchanged'};
     const basket={...item,request_id:crypto.randomUUID(),mode,provider};
     const result=await send('preview',{...basket,scan_id});
-    if (result.state==='renewal' && /^\d{4}-\d{2}-\d{2}$/.test(result.until) && result.offer) {
+    if (['renewal','rule_change'].includes(result.state) && /^\d{4}-\d{2}-\d{2}$/.test(result.until) && result.offer) {
       return {...result, basket:{...basket,offer:result.offer}};
     }
-    return result.state==='renewal'?{state:'unavailable'}:result;
+    return ['renewal','rule_change'].includes(result.state)?{state:'unavailable'}:result;
   }
 
   function start(item) {
@@ -158,7 +158,7 @@ const kioskPayment = (() => {
     const session=current={id:item.request_id||crypto.randomUUID(),kind:item.kind,amount:item.amount,mode,provider,
       phase:'starting',deadline:Date.now()+300000,version:0,errors:0};
     activity();
-    if (item.offer) notice(session,'Продлеваем скипасс','loader','Проверяем новый срок действия карты…');
+    if (item.offer) notice(session,'Обновляем скипасс','loader','Проверяем данные карты…');
     else if (mode==='qr') notice(session,'Готовим QR-код','qr-code','Проверяем стоимость заказа…');
     else notice(session,'Оплата картой','credit-card','Следуйте инструкциям на банковском терминале.');
     send('start',{...item,request_id:session.id,mode,provider},mode==='qr'?16000:80000)

@@ -106,6 +106,18 @@ class PaymentTests(unittest.TestCase):
             self.assertEqual(remote.call_count, 1)
         self.dc.assert_not_called()
 
+    def test_conversion_is_bound_to_the_scan_and_server_controls_the_rule(self):
+        service = Checkout(SERVER)
+        data = dict(self.data, mode='qr', provider='tinkoff')
+        offer = '1799000000.' + 'b' * 64
+        reply = dict(state='rule_change', target_rule='New', offer=offer, until='2027-12-15', extend=True)
+        token = service.remember(data['card_number'])
+        with patch('vg_sync.post', return_value=reply) as remote:
+            self.assertEqual(service.request('preview', dict(data, scan_id=token)), reply)
+            self.assertEqual(service.request('start', dict(data, offer=offer, target_rule='Other'))['state'], 'unavailable')
+            self.assertEqual(remote.call_count, 1)
+        self.dc.assert_not_called()
+
     def test_browser_cannot_report_success_or_override_credentials(self):
         service = self.bridge()
         for action, extra in [('status', {'outcome': 'approved'}), ('acquiring', {}), ('start', {'terminal_code': 'other'}),

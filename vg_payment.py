@@ -60,7 +60,7 @@ class Checkout:
             if not scan or scan[:2] != (token, data['card_number']) or scan[2] <= time.monotonic():
                 raise ValueError()
         result = self.remote('preview', data)
-        if result['state'] == 'renewal':
+        if result['state'] in ('renewal', 'rule_change'):
             with self.scan_lock:
                 if self.scan != scan:
                     raise ValueError()
@@ -82,9 +82,15 @@ class Checkout:
         if action == 'preview':
             if result.get('state') == 'unchanged':
                 return {'state': 'unchanged'}
-            if (result.get('state') == 'renewal' and re.fullmatch(r'\d{10}\.[0-9a-f]{64}', result.get('offer', ''))
+            if (result.get('state') in ('renewal', 'rule_change') and re.fullmatch(r'\d{10}\.[0-9a-f]{64}', result.get('offer', ''))
                     and re.fullmatch(r'\d{4}-\d{2}-\d{2}', result.get('until', ''))):
-                return {key: result[key] for key in ('state', 'offer', 'until')}
+                fields = ('state', 'offer', 'until')
+                if result['state'] == 'rule_change':
+                    if (type(result.get('extend')) is not bool or not isinstance(result.get('target_rule'), str)
+                            or not result['target_rule'].strip() or len(result['target_rule']) > 160):
+                        raise ValueError()
+                    fields += ('target_rule', 'extend')
+                return {key: result[key] for key in fields}
             raise ValueError()
         if result.get('state') not in STATES or type(result.get('amount')) is not int:
             raise ValueError('Invalid checkout response')

@@ -14,7 +14,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     const page=await browser.newPage({viewport:{width:1080,height:1920},hasTouch:true});
     const errors=[], starts=[],cancels=[];
     let provider='tinkoff', mode='qr', state, order, remaining=179;
-    let renew=false, walletError=null, card='000AB123';
+    let change=false, renew=false, walletError=null, card='000AB123';
     const entry=data=>({data,stale:false,updated:Date.parse(date+'T12:00Z')/1000});
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
     const catalog_config={buttons:[{type:'skipass_topups',title:'Скипасс',
@@ -33,7 +33,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         catalog:entry({catalog_config,payment_mode:mode,payment_provider:provider,
           skipass_topup_section_enabled:true,day_types_calendar:[{date,type:'working'}]})}});
       if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:card,...(renew?{scan_id:'test'}:{})}});
-      if(file==='/api/vg/checkout/preview') return route.fulfill({json:{state:'renewal',until:'2027-12-15',offer:'test-offer'}});
+      if(file==='/api/vg/checkout/preview') return route.fulfill({json:{state:change?'rule_change':'renewal',target_rule:'skipass 26\\27',extend:change==='extend',until:'2027-12-15',offer:'test-offer'}});
       if(file==='/api/vg/checkout/start'){
         const data=req.postDataJSON();
         starts.push(data);
@@ -152,6 +152,23 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await code.waitFor();
       assert.equal(starts.at(-1).offer,'test-offer');
       assert.equal(starts.at(-1).kind,kind);
+      await tap('[data-checkout=cancel]');
+      await page.locator('#home').waitFor();
+    }
+    for (change of ['extend','keep']) {
+      const n=starts.length;
+      await tap('[data-action=pass]');
+      await tap('[data-pass=select]');
+      await page.getByText('Обновить и оплатить').waitFor();
+      assert.equal(starts.length,n);
+      assert(await fits());
+      assert((await page.innerText('dialog')).includes('skipass 26\\27'));
+      assert.equal((await page.innerText('dialog')).includes('15.12.2027'),change==='extend');
+      await capture(page.locator('dialog'),'rule-'+change);
+      await tap('[data-pass=pay]');
+      await code.waitFor();
+      assert.equal(starts.at(-1).offer,'test-offer');
+      assert(!('target_rule' in starts.at(-1)));
       await tap('[data-checkout=cancel]');
       await page.locator('#home').waitFor();
     }
