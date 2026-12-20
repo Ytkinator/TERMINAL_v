@@ -18,12 +18,11 @@ const skipass = (() => {
     return '<img src="'+url+'" alt="" style="object-position:'+pos+'">';
   };
 
-  function show(data, date) {
-    currentDay = dayType(data,date);
-    currentDate = date;
-    const day = currentDay === 'working' ? 'weekday' : currentDay;
+  // The directory and the purchase flow read the same published CRM sections.
+  function catalogSections(data) {
+    if (!data || data.skipass_topup_section_enabled === false) return [];
     const buttons = array(data.catalog_config?.buttons).filter(b => b?.type === 'skipass_topups' && b.enabled !== false);
-    full = data.skipass_topup_section_enabled === false ? [] : buttons.flatMap(button =>
+    return buttons.flatMap(button =>
       array(button.sections).map(section => ({
         title:[buttons.length > 1 ? text(button.title) : '', text(section.title)].filter(Boolean).join(' · '),
         description:text(button.description),
@@ -33,6 +32,13 @@ const skipass = (() => {
         })).filter(group => group.items.length)
       })).filter(section => section.groups.length)
     );
+  }
+
+  function show(data, date) {
+    currentDay = dayType(data,date);
+    currentDate = date;
+    const day = currentDay === 'working' ? 'weekday' : currentDay;
+    full = catalogSections(data);
     sections = full.map(section=>({...section, groups:section.groups.map(group=>({...group,
       items:group.items.filter(i=>i.age==='adult' && (i.day_type==='universal' || (day && i.day_type===day)))
     })).filter(group=>group.items.length)})).filter(s=>s.groups.length);
@@ -90,14 +96,45 @@ const skipass = (() => {
       '<button class="passSecondary" data-action="storage">'+icon('lock-keyhole')+'Пополнение локеров'+icon('chevron-right')+'</button>');
   }
 
-  function allPasses() {
-    const groups = full.map(section => '<section class="stack">'+
+  function detailedRates(catalog) {
+    return catalog.map(section => '<section class="stack">'+
       (section.title && section.title!=='Тарифы' ? '<h2>'+esc(section.title)+'</h2>' : '')+
       section.groups.map(group => (group.title ? '<h3>'+esc(group.title)+'</h3>' : '')+
         table({headers:['Тариф','Дни','Стоимость'], rows:group.items.map(i=>[
           [normalize(i.name),audience(i,group)].filter(Boolean).join(' · '),
           label(days,i.day_type) || '—',rub(i.price)
         ])})).join('')+'</section>').join('');
+  }
+
+  function directory(data) {
+    if (!data) return '<p class="subtle">Обновляем тарифы на скипассы…</p>';
+    const catalog = catalogSections(data);
+    if (!catalog.length) return '<p class="subtle">Нет доступных тарифов</p>';
+
+    // Pair prices only for matching sessions. Keep custom CRM groups and
+    // ambiguous rows separate using the full directory layout.
+    const rows = new Map();
+    const [section] = catalog;
+    if (catalog.length > 1 || (section.title && section.title !== 'Тарифы')) return detailedRates(catalog);
+    for (const group of section.groups) {
+      for (const item of group.items) {
+        const day = label(days,item.day_type);
+        if (!day || !['adult','child'].includes(item.age) || (group.title && audience(item, group))) {
+          return detailedRates(catalog);
+        }
+        const title = day+' · '+normalize(item.name);
+        if (!rows.has(title)) rows.set(title, {title});
+        const row = rows.get(title);
+        if (row[item.age] !== undefined) return detailedRates(catalog);
+        row[item.age] = rub(item.price);
+      }
+    }
+    return table({headers:['День и тариф','Взрослый','Детский'],
+      rows:Array.from(rows.values(), row => [row.title,row.adult ?? '—',row.child ?? '—'])});
+  }
+
+  function allPasses() {
+    const groups = detailedRates(full);
     modal('Все тарифы на скипассы','<div class="stack passMatrix"><p>На терминале можно выбрать взрослый тариф на сегодня. Детские тарифы оформляются в кассе.</p>'+
       groups+'<button class="primary" data-action="close">Вернуться к выбору</button></div>');
   }
@@ -276,5 +313,5 @@ const skipass = (() => {
     if (pass === 'pay') payment();
     if (pass === 'close') dialog.close();
   });
-  return {show,leave,topup,waiting:()=>!!scan};
+  return {show,leave,topup,directory,waiting:()=>!!scan};
 })();

@@ -191,21 +191,41 @@ const base = 'http://localhost:19998';
       }
       if(name==='rates'){
         const rows=page.locator('.summary table').first().locator('tbody tr');
-        assert.equal(await rows.count(),5);
-        const row=n=>rows.nth(n).evaluate(el=>el.innerText.replace(/\s/g,''));
-        assert.match(await row(2),/Утро2700₽11:00–16:001900₽10:00–16:00/);
-        assert.match(await row(3),/Вечер2100₽16:00–23:001500₽16:00–22:00/);
-        assert.match(await row(4),/3000₽2000₽/);
+        assert.equal(await rows.count(),1);
+        assert.equal(await rows.first().evaluate(el=>el.innerText.replace(/\s/g,'')), 'Будни·Тест125₽100₽');
         assert.equal(await page.locator('.summary h2 + .lockerCost').count(),1);
         assert.equal(await page.locator('.summary button').count(),0);
-        const merged=await page.evaluate(()=>{
-          const html=passRateTable({headers:['День','Взрослый','Детский'],
-            rows:[['Выходные · Утро','A','B'],['Выходные, 10:00–22:00','C','D']]});
-          const doc=new DOMParser().parseFromString(html,'text/html');
-          return [...doc.querySelectorAll('tbody tr')].map(tr=>tr.textContent);
-        });
-        assert.equal(merged.length,3);
-        assert.equal(merged[0],'Выходные · УтроAB');
+        const cases = await page.evaluate(item=>{
+          const button = items => ({type:'skipass_topups',sections:[{groups:[{items}]}]});
+          const rates = (...buttons) => skipass.directory({catalog_config:{buttons}});
+          const child = {...item,age:'child',price:500};
+          const holiday = {...item,day_type:'holiday',name:'Дневной (10:00 - 16:00)'};
+          const weekend = {...holiday,day_type:'weekend',price:3200};
+          return {
+            disabled:skipass.directory({skipass_topup_section_enabled:false,catalog_config:{buttons:[button([item])]}}),
+            missing:allRates(snapshot.rates.data,null),
+            days:rates(button([holiday,weekend,{...child,name:weekend.name,day_type:'weekend'}])),
+            duplicate:rates(button([item,{...item,price:999}])),
+            hidden:rates({...button([child]),enabled:false},button([item])),
+            categories:rates(button([item]),button([{...item,name:'<img>',price:0,age:'universal'}]))
+          };
+        },fakeItem);
+        assert.doesNotMatch(cases.disabled,/125/);
+        assert.match(cases.missing,/Обновляем тарифы на скипассы/);
+        assert.doesNotMatch(cases.missing,/Будни,|Выходные,/);
+        assert.match(cases.days,/Праздники · Дневной \(10:00–16:00\).*125.*—/);
+        assert.match(cases.days.replace(/\s/g,''),/Выходные·Дневной\(10:00–16:00\).*3200₽.*500₽/);
+        assert.match(cases.duplicate,/125.*999/);
+        assert.doesNotMatch(cases.hidden,/500/);
+        assert.match(cases.categories,/125.*&lt;img&gt;.*Все возрасты.*0/);
+        assert.doesNotMatch(cases.categories,/<img>/);
+        fakeItem.price=175;
+        await page.evaluate(()=>syncLocal());
+        assert.match(await rows.innerText(),/125/);
+        await tap('#back');
+        await action('rates');
+        assert.match(await rows.innerText(),/175/);
+        fakeItem.price=125;
       }
       await tap('#back');
     }

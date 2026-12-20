@@ -133,26 +133,13 @@ function storageView(data, rules, amount) {
       : '<p>Пополнение сейчас недоступно. Обратитесь в кассу курорта.</p>') + '</div></div>';
 }
 
-// These owner-approved weekend sessions are informational only. Published rows take priority.
-function passRateTable(data) {
-  const fullDay = data.rows.findIndex(([label]) => /выходн/i.test(label) && /весь день|10:00.*22:00/i.test(label));
-  if (fullDay < 0 || data.headers.length !== 3 || !/взросл/i.test(data.headers[1]) || !/детск/i.test(data.headers[2])) return table(data);
-  const sessions = [
-    ['Утро', /утр|дневн|(?:10|11):00.*16:00/i, [2700,'11:00–16:00'], [1900,'10:00–16:00']],
-    ['Вечер', /вечер|16:00.*(?:22|23):00/i, [2100,'16:00–23:00'], [1500,'16:00–22:00']]
-  ];
-  const rows = data.rows.slice();
-  const extra = sessions.filter(([,match])=>!rows.some(([day])=>/выходн/i.test(day) && match.test(day)))
-    .map(([name,,adult,child])=>['Выходные · '+name,adult,child]);
-  rows.splice(fullDay,0,...extra);
-  return table({headers:data.headers,rows});
-}
-
-function allRates(data) {
-  const group = key => '<div class="stack"><h2>'+key+'</h2>'+
-    (key==='Скипассы' ? passRateTable(data.tables[key]) : table(data.tables[key]))+'</div>';
-  return title('Тарифы') + '<div class="summary"><div class="stack">' + group('Скипассы') + group('Прокат') +
-    '</div><div class="stack">' + group('Инструкторы') +
+function allRates(data, catalog) {
+  const group = (name, html) => '<div class="stack"><h2>'+name+'</h2>'+html+'</div>';
+  const passes = group('Скипассы',skipass.directory(catalog));
+  if (!data) return title('Тарифы')+passes;
+  const prices = key => group(key,table(data.tables[key]));
+  return title('Тарифы') + '<div class="summary"><div class="stack">' + passes + prices('Прокат') +
+    '</div><div class="stack">' + prices('Инструкторы') +
     '<div class="stack"><h2>Локеры</h2><div class="lockerCost">'+icon('clock-3')+lockerPrice(data)+'</div></div></div></div>';
 }
 
@@ -394,7 +381,7 @@ document.addEventListener('click',event=>{
   renderTrip();
 });
 
-const needed = {pass:['catalog'],rent:['catalog','rent'],storage:['rates','limits'],rates:['rates']};
+const needed = {pass:['catalog'],rent:['catalog','rent'],storage:['rates','limits'],rates:['catalog','rates']};
 function openView(name, amount) {
   kioskPayment.leave();
   skipass.leave();
@@ -423,23 +410,21 @@ function openView(name, amount) {
     mapView();
   } else if (name === 'tickets') {
     refreshTickets();
+  } else if (name === 'rates') {
+    if (!catalog || !data) waitingView = name;
+    const fallback = !data && savedRates?.tables ? savedRates : null;
+    if (fallback) $('#status').textContent = 'Прокат, инструкторы и локеры на '+fallback.asOf;
+    inside.innerHTML = allRates(data || fallback,catalog);
   } else if (needed[name].some(k=>!snapshot[k])) {
     waitingView = name;
-    if (name==='rates' && savedRates?.tables) {
-      $('#status').textContent = 'Сохранённые тарифы на '+savedRates.asOf;
-      inside.innerHTML = allRates(savedRates);
-    } else {
-      inside.innerHTML = '<div class="pane"><h2>Обновляем каталог</h2><p>Раздел откроется автоматически, когда данные поступят на терминал.</p>'+
-        '<button class="primary" data-action="home">На главную</button></div>';
-    }
+    inside.innerHTML = '<div class="pane"><h2>Обновляем каталог</h2><p>Раздел откроется автоматически, когда данные поступят на терминал.</p>'+
+      '<button class="primary" data-action="home">На главную</button></div>';
   } else if (name === 'pass') {
     skipass.show(catalog, viewedDate);
   } else if (name === 'rent') {
     rental.show(snapshot.rent.data, catalog, viewedDate);
   } else if (name === 'storage') {
     inside.innerHTML = storageView(data,snapshot.limits.data,amount);
-  } else if (name === 'rates') {
-    inside.innerHTML = allRates(data);
   }
   lucide.createIcons();
 }
