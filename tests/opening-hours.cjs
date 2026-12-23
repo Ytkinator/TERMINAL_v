@@ -11,6 +11,7 @@ const base = 'http://localhost:19998';
     page.setDefaultTimeout(6000);
     const windows = [{start:'09:00',end:'16:30'}, {start:'17:00',end:'23:00'}];
     const errors = [];
+    let day = {resort:windows,school:windows,rent:[]};
     page.on('pageerror', e => errors.push(e.message));
     await page.route('**/*', route => {
       const url = new URL(route.request().url());
@@ -18,7 +19,8 @@ const base = 'http://localhost:19998';
       if (url.pathname === '/api/opening-hours') {
         assert.equal(route.request().method(), 'POST');
         assert.equal(route.request().postData(), '{}');
-        return route.fulfill({json:{data:{today:'d',days:{d:{resort:windows,school:windows,rent:[]}}}}});
+        if (!day) return route.fulfill({status:503, json:{}});
+        return route.fulfill({json:{data:{today:'d',days:{d:day}}}});
       }
       if (url.pathname === '/api/categories') return route.fulfill({json:require('./vg_catalog.json')});
       if (url.pathname.startsWith('/api/')) return route.fulfill({json:{}});
@@ -37,6 +39,16 @@ const base = 'http://localhost:19998';
         inSchoolWindow('17:00','23:00'), getPreferredInstructorEndTime('16:30',['16:30','17:00','17:30'])];
     }, windows);
     assert.deepEqual(actual, [false,true,true,'']);
+    day = {resort:null,school:null,rent:null};
+    await page.reload();
+    await page.locator('#screen-splash').tap();
+    await page.locator('#opening-toggle').tap();
+    assert.deepEqual(await page.locator('#opening-rows p').allTextContents(), ['КурортРаботает','ШколаРаботает','ПрокатРаботает']);
+    assert.equal(await page.textContent('#rent-hours'), 'Работает');
+    day = null;
+    await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/opening-hours')), page.reload()]);
+    assert.equal(await page.locator('#opening-toggle').isHidden(), true);
+    assert.equal(await page.textContent('#rent-hours'), '');
     assert.deepEqual(errors, []);
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });

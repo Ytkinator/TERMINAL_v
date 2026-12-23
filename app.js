@@ -7,6 +7,7 @@ var LOCAL_SERVER = (window.location && window.location.origin && window.location
   : 'http://localhost:9999';
 var API_URL = LOCAL_SERVER + '/api/categories'; // proxied via server.py (credentials injected server-side)
 function openingText(hours) {
+  if (hours === null) return 'Работает';
   if (!Array.isArray(hours)) return '';
   return hours.length ? hours.map(function (row) { return row.start + '–' + row.end; }).join(', ') : 'Закрыто';
 }
@@ -29,11 +30,11 @@ function initOpeningHours() {
       row.appendChild(document.createTextNode(text));
       rows.appendChild(row);
     }
-    Object.keys(labels).forEach(function (key) { appendRow(labels[key], openingText(day && day[key])); });
+    if (day) Object.keys(labels).forEach(function (key) { appendRow(labels[key], openingText(day[key])); });
     if (day && Array.isArray(objects)) objects.forEach(function (item) {
       if (item.title) appendRow(item.title, item.hours);
     });
-    document.getElementById('rent-hours').textContent = openingText(day && day.rent);
+    document.getElementById('rent-hours').textContent = day ? openingText(day.rent) : '';
     toggle.hidden = !rows.childElementCount;
     if (toggle.hidden && dialog.open) dialog.close();
   }

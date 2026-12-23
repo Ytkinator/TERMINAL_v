@@ -22,7 +22,7 @@ class LocalCatalog(unittest.TestCase):
             'resort': None, 'school': [{'start': '09:00', 'end': '16:30'}, {'start': '17:00', 'end': '23:00'}],
             'rent': [], 'internal': 'ignore'}}}}
         self.assertEqual(sync.load_hours(profile()), {
-            'today': '2030-01-02', 'school': '09:00–16:30, 17:00–23:00', 'rent': 'Закрыто'})
+            'today': '2030-01-02', 'resort': 'Работает', 'school': '09:00–16:30, 17:00–23:00', 'rent': 'Закрыто'})
         post.assert_called_once_with('https://vg-admin.eskimos.ski/api/v1/tickets/terminal/opening-hours',
                                      {'terminal_code': 'do-not-store'})
 

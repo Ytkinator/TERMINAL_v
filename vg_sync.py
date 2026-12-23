@@ -41,8 +41,11 @@ def load_hours(server):
     today = date.fromisoformat(data['today']).isoformat()
     result = {'today': today}
     for key in ('resort', 'school', 'rent'):
-        hours = data['days'][today].get(key)
+        if key not in data['days'][today]:
+            continue
+        hours = data['days'][today][key]
         if hours is None:
+            result[key] = 'Работает'
             continue
         windows = []
         for row in hours:
