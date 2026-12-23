@@ -47,7 +47,7 @@
       font-display: swap;
     }
   </style>
-  <link rel="stylesheet" href="styles.css?v=20260330">
+  <link rel="stylesheet" href="styles.css?v=20261223">
 </head>
 <body>
   <div id="app">
@@ -82,6 +82,12 @@
         <div class="header-left">
           <img src="images/VG_logo_masked.svg" class="header-logo-img" alt="Воробьёвы Горы">
         </div>
+        <button id="opening-toggle" type="button" hidden>Часы работы</button>
+        <dialog id="opening-dialog" aria-label="Время работы сегодня">
+          <h2>Сегодня на курорте</h2>
+          <div id="opening-rows"></div>
+          <form method="dialog"><button>Закрыть</button></form>
+        </dialog>
         <div class="header-right">
           <button class="lang-btn" onclick="toggleLangDropdown(event)"><img class="lang-current-flag" src="images/flags/ru.svg" alt="Lang"></button>
         </div>
@@ -672,7 +678,7 @@
 
       <div class="rent-content">
         <div class="rent-title-row">
-          <span class="rent-title">Прокат снаряжения</span>
+          <span class="rent-title">Прокат снаряжения</span><span class="opening-label" id="rent-hours"></span>
         </div>
 
         <div class="rent-cat-tabs">
@@ -769,7 +775,7 @@
 
       <div class="instructors-content">
         <div class="instructors-title-row">
-          <span class="instructors-title" id="instructors-screen-title">Индивидуальные занятия</span>
+          <span class="instructors-title" id="instructors-screen-title">Индивидуальные занятия</span><span class="opening-label" id="school-hours"></span>
         </div>
 
         <div class="instructor-date-tabs" id="instructors-date-tabs"></div>
@@ -1320,6 +1326,6 @@
   <script src="i18n.js?v=20260330"></script>
   <script src="qrcode.min.js?v=20260330"></script>
   <script src="ticket-service.js?v=20260330"></script>
-  <script src="app.js?v=20260330"></script>
+  <script src="app.js?v=20261223"></script>
 </body>
 </html>

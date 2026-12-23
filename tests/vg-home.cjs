@@ -38,6 +38,7 @@ const base = 'http://localhost:19998';
         '/api/vg/weather':{degrees:-3.8,condition:'cloudy'},
         '/api/vg/reader':reading ? {state:'read',card_number:'0000ABCD'} : {state:'waiting'},
         '/api/vg/snapshot':{
+          hours:entry({today:date,resort:'09:00–16:30, 17:00–23:00',school:'10:00–19:00',rent:'Закрыто'}),
           limits:entry({enabled:true,bounds:[100,300,100],presets:[100,200,300,500]}),
           rates:entry(staticRates),resort:entry(resort),
           catalog:entry({catalog_config,ticket_section_enabled:ticketsEnabled,day_types_calendar:[{date,type:'working'},{date:weekend,type:'weekend'}]}),
@@ -59,7 +60,11 @@ const base = 'http://localhost:19998';
     await page.goto(base);
     await page.locator('#weather span').filter({hasText:'-4 °C'}).waitFor();
     assert.match(await page.innerText('#clock'),/\d\d:\d\d/);
-    assert.equal(await page.locator('nav button').count(),1);
+    assert.equal(await page.locator('nav button').count(),2);
+    await action('hours');
+    assert.match(await page.innerText('#dialog'), /09:00–16:30, 17:00–23:00/);
+    assert.match(await page.innerText('#dialog'), /Закрыто/);
+    await action('close');
     assert.equal(await page.locator('.cards [data-action="tickets"]').count(),1);
     assert.match(await page.innerText('footer'),/Система автоматизации Eskimos.ski/);
     assert.doesNotMatch(await page.innerText('footer'),/Оплата|Воробьёвы горы/);

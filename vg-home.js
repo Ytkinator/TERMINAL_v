@@ -53,6 +53,7 @@ async function syncLocal() {
   const update = await get('/api/vg/snapshot', {signal:AbortSignal.timeout(3000)});
   if (!update.unavailable) snapshot = update;
   else for (const item of Object.values(snapshot)) item.stale = true;
+  $('nav [data-action="hours"]').hidden = !hoursRows();
   const ticketsOff = snapshot.catalog?.data.ticket_section_enabled === false ||
     snapshot.tickets?.data.sections.length === 0;
   $('.cards [data-action="tickets"]').hidden = ticketsOff;
@@ -64,6 +65,14 @@ async function syncLocal() {
   if (screenName === 'map') refreshMapStatus();
   const ready = ['rates','catalog','limits','rent'].every(key => snapshot[key]);
   setTimeout(syncLocal, ready ? 15000 : 2000);
+}
+
+function hoursRows() {
+  const entry = snapshot.hours;
+  if (!entry || entry.stale || entry.data?.today !== today()) return '';
+  return Object.entries({resort:'Курорт', school:'Школа', rent:'Прокат'})
+    .filter(([key]) => entry.data[key])
+    .map(([key,label]) => '<p class="row"><b>'+label+'</b><span>'+esc(entry.data[key])+'</span></p>').join('');
 }
 
 function showStatus(keys) {
@@ -433,6 +442,7 @@ document.addEventListener('click', event => {
   const button = event.target.closest('button[data-action]');
   if (!button || button.disabled) return;
   const {action,value} = button.dataset;
+  if (action === 'hours') return modal('Сегодня на курорте', hoursRows());
   if (action === 'close') return dialog.close();
   if (action === 'topup' && screenName==='storage' && selected) return skipass.topup(selected);
   if (['sum','plus','minus'].includes(action)) {

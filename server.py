@@ -275,6 +275,8 @@ class TerminalHandler(http.server.SimpleHTTPRequestHandler):
     def do_POST(self):
         if self.path == '/print':
             self._handle_print()
+        elif self.path == '/api/opening-hours':
+            self._proxy_group_request('/api/v1/tickets/terminal/opening-hours', drain_body=True, log_prefix='HOURS')
         elif self.path == '/api/categories':
             self._handle_api_proxy()
         elif self.path == '/api/tickets/create':

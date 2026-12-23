@@ -16,6 +16,16 @@ def profile(name='Test'):
 
 
 class LocalCatalog(unittest.TestCase):
+    @patch.object(sync, 'post')
+    def test_hours_only_publish_todays_intervals(self, post):
+        post.return_value = {'data': {'today': '2030-01-02', 'days': {'2030-01-02': {
+            'resort': None, 'school': [{'start': '09:00', 'end': '16:30'}, {'start': '17:00', 'end': '23:00'}],
+            'rent': [], 'internal': 'ignore'}}}}
+        self.assertEqual(sync.load_hours(profile()), {
+            'today': '2030-01-02', 'school': '09:00–16:30, 17:00–23:00', 'rent': 'Закрыто'})
+        post.assert_called_once_with('https://vg-admin.eskimos.ski/api/v1/tickets/terminal/opening-hours',
+                                     {'terminal_code': 'do-not-store'})
+
     @patch.object(sync.vg_public, 'read')
     def test_widget_ticket_sections_are_isolated_and_survive_restart(self, read):
         service = {'code': 'tickets', 'enabled': True, 'payment_types': {'online': True}}

@@ -18,7 +18,7 @@ import vg_public
 
 RENT = 'https://stkvg.ru/api/v1/widget/catalog/rent'
 QUOTE = 'https://stkvg.ru/api/v1/widget/quote'
-INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 90, 'tickets': 120}
+INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 90, 'tickets': 120, 'hours': 60}
 
 
 def post(url, payload, headers=None):
@@ -34,6 +34,27 @@ def terminal_api(server):
     if server.BACKEND_API_BASE_URL != 'https://vg-admin.eskimos.ski':
         raise ValueError('Different school')
     return server.BACKEND_API_BASE_URL + '/api/v1/tickets/terminal/'
+
+
+def load_hours(server):
+    data = post(terminal_api(server) + 'opening-hours', {'terminal_code': server.TERMINAL_CODE})['data']
+    today = date.fromisoformat(data['today']).isoformat()
+    result = {'today': today}
+    for key in ('resort', 'school', 'rent'):
+        hours = data['days'][today].get(key)
+        if hours is None:
+            continue
+        windows = []
+        for row in hours:
+            start, end = row['start'], row['end']
+            time.strptime(start, '%H:%M')
+            if end != '24:00':
+                time.strptime(end, '%H:%M')
+            if len(start) != 5 or len(end) != 5 or start >= end:
+                raise ValueError('Invalid opening hours')
+            windows.append(start + '–' + end)
+        result[key] = ', '.join(windows) or 'Закрыто'
+    return result
 
 
 def load_resort(server):
@@ -168,7 +189,7 @@ class Snapshot:
         self.failed = set()
         self.loaders = {'catalog': lambda: load_catalog(server), 'rates': vg_public.rates,
                         'limits': vg_public.limits, 'rent': load_rent, 'resort': lambda: load_resort(server),
-                        'tickets': vg_public.tickets}
+                        'tickets': vg_public.tickets, 'hours': lambda: load_hours(server)}
         for key in INTERVALS:
             try:
                 entry = json.loads(self.path(key).read_bytes())

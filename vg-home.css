@@ -68,6 +68,8 @@ nav {display:grid;grid-template-columns:1.4fr 1fr;gap:0;background:var(--navy);c
 nav button,#weather{height:100%;position:relative;gap:.88rem;font-weight:700}
 nav>*+*::before{content:'';position:absolute;left:0;top:21%;bottom:21%;width:2px;background:#ffffff52}
 nav svg{stroke-width:1.6}
+nav:has([data-action="hours"]:not([hidden])) {grid-template-columns:1.25fr 1.15fr .85fr;font-size:.95rem}
+nav:has([data-action="hours"]:not([hidden])) button {gap:.4rem;font-size:inherit}
 #weather{font-size:1.23rem;letter-spacing:-.025em}
 #weather small{font-size:.77em;font-weight:500;letter-spacing:0}
 .cards {display:grid;grid-template:1fr 1fr / 1fr 1fr;gap:var(--gap);min-height:0}

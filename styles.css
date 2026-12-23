@@ -76,6 +76,16 @@ body {
   z-index: 10;
 }
 
+#opening-toggle, #opening-dialog button {
+  background: #222; color: white; font: inherit; font-size: 22px;
+  padding: 14px 24px; border-radius: 40px; border: 1px solid #666;
+}
+#opening-dialog { margin: auto; padding: 36px; border: 0; border-radius: 24px; width: min(660px,90vw); max-height: 85vh; overflow-y: auto; overflow-wrap: anywhere; color: #141414; }
+#opening-dialog::backdrop { background: #000a; }
+#opening-rows { margin: 22px 0; }
+#opening-rows p { display: flex; justify-content: space-between; gap: 20px; font-size: 22px; padding: 18px 0; border-top: 1px solid #ddd; }
+.opening-label { font-size: 19px; margin-inline-start: 18px; font-weight: 500; }
+
 /* === Header === */
 .header {
   display: flex;

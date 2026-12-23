@@ -6,6 +6,51 @@ var LOCAL_SERVER = (window.location && window.location.origin && window.location
   ? window.location.origin
   : 'http://localhost:9999';
 var API_URL = LOCAL_SERVER + '/api/categories'; // proxied via server.py (credentials injected server-side)
+function openingText(hours) {
+  if (!Array.isArray(hours)) return '';
+  return hours.length ? hours.map(function (row) { return row.start + '–' + row.end; }).join(', ') : 'Закрыто';
+}
+
+function initOpeningHours() {
+  var toggle = document.getElementById('opening-toggle');
+  var dialog = document.getElementById('opening-dialog');
+  if (!toggle || !dialog || document.body.dataset.rehearsal) return;
+  toggle.onclick = function () { dialog.showModal(); };
+  function render(day, objects) {
+    var rows = document.getElementById('opening-rows');
+    rows.textContent = '';
+    var labels = {resort: 'Курорт', school: 'Школа', rent: 'Прокат'};
+    function appendRow(name, text) {
+      if (!text) return;
+      var row = document.createElement('p');
+      var title = document.createElement('strong');
+      title.textContent = name;
+      row.appendChild(title);
+      row.appendChild(document.createTextNode(text));
+      rows.appendChild(row);
+    }
+    Object.keys(labels).forEach(function (key) { appendRow(labels[key], openingText(day && day[key])); });
+    if (day && Array.isArray(objects)) objects.forEach(function (item) {
+      if (item.title) appendRow(item.title, item.hours);
+    });
+    document.getElementById('rent-hours').textContent = openingText(day && day.rent);
+    toggle.hidden = !rows.childElementCount;
+    if (toggle.hidden && dialog.open) dialog.close();
+  }
+  async function update() {
+    try {
+      var response = await fetch(LOCAL_SERVER + '/api/opening-hours', {method:'POST', body:'{}', signal: AbortSignal.timeout(12000)});
+      var data = response.ok && (await response.json()).data;
+      render(data && data.days[data.today], data && data.objects);
+    } catch (error) {
+      render(null);
+    }
+    setTimeout(update, 60000);
+  }
+  update();
+}
+document.addEventListener('DOMContentLoaded', initOpeningHours);
+
 var VERSION_URL = LOCAL_SERVER + '/api/version';
 var TERMINAL_SYSTEM_VERSION = '3.1.4';
 var TERMINAL_SYSTEM_NAME = '';
@@ -1902,6 +1947,7 @@ function renderInstructorFilters() {
 
   var catalog = loadedInstructorCatalog || {};
   var dates = Array.isArray(catalog.dates) ? catalog.dates : [];
+  document.getElementById('school-hours').textContent = openingText(catalog.school_hours);
   var timeSlots = Array.isArray(catalog.time_slots) ? catalog.time_slots : [];
   var implements = Array.isArray(catalog.implements) ? catalog.implements : [];
 
@@ -1971,6 +2017,11 @@ function renderInstructorTimeOptions(containerEl, timeSlots, selectedValue, kind
 
   timeSlots.forEach(function(time) {
     var isDisabled = isInstructorPastTimeForSelectedDate(time);
+    if (Array.isArray(loadedInstructorCatalog.school_hours)) {
+      isDisabled = isDisabled || (kind === 'start'
+        ? !getPreferredInstructorEndTime(time, timeSlots)
+        : !inSchoolWindow(selectedInstructorStartTime, time));
+    }
     var btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'instructor-time-option' + (time === selectedValue ? ' active' : '') + (isDisabled ? ' disabled' : '');
@@ -2059,7 +2110,19 @@ function normalizeInstructorTimeRange(changedKind) {
   if (!loadedInstructorCatalog) return;
 
   var slots = Array.isArray(loadedInstructorCatalog.time_slots) ? loadedInstructorCatalog.time_slots : [];
-  if (slots.length === 0) return;
+  if (slots.length === 0) {
+    selectedInstructorStartTime = selectedInstructorEndTime = '';
+    return;
+  }
+  if (Array.isArray(loadedInstructorCatalog.school_hours)) {
+    if (!getPreferredInstructorEndTime(selectedInstructorStartTime, slots)) {
+      selectedInstructorStartTime = getFirstSelectableInstructorStartTime(slots);
+    }
+    if (!inSchoolWindow(selectedInstructorStartTime, selectedInstructorEndTime)) {
+      selectedInstructorEndTime = getPreferredInstructorEndTime(selectedInstructorStartTime, slots);
+    }
+    return;
+  }
 
   if (!selectedInstructorStartTime || slots.indexOf(selectedInstructorStartTime) === -1) {
     selectedInstructorStartTime = getFirstSelectableInstructorStartTime(slots) || slots[0];
@@ -2109,7 +2172,18 @@ function getFirstSelectableInstructorStartTime(slots) {
   return '';
 }
 
+function inSchoolWindow(start, end) {
+  return !!start && end > start && loadedInstructorCatalog.school_hours.some(function (pair) {
+    return pair.start <= start && end <= pair.end;
+  });
+}
+
 function getPreferredInstructorEndTime(startTime, slots) {
+  if (loadedInstructorCatalog && Array.isArray(loadedInstructorCatalog.school_hours)) {
+    if (slots.indexOf(startTime) < 0) return '';
+    var hour = getInstructorTimeAfterMinutes(startTime, 60, slots);
+    return inSchoolWindow(startTime, hour) ? hour : (slots.find(function (slot) { return inSchoolWindow(startTime, slot); }) || '');
+  }
   var oneHourEnd = getInstructorTimeAfterMinutes(startTime, 60, slots);
   if (oneHourEnd) return oneHourEnd;
 
@@ -2133,7 +2207,7 @@ function getPreferredInstructorStartTime(endTime, slots) {
 
 function getInstructorTimeAfterMinutes(time, minutes, slots) {
   var total = instructorTimeToMinutes(time) + minutes;
-  if (total < 0 || total >= 24 * 60) return '';
+  if (total < 0 || total > 24 * 60) return '';
 
   var hours = Math.floor(total / 60);
   var mins = total % 60;
