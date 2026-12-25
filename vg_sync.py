@@ -235,15 +235,24 @@ class Snapshot:
                     for k, v in self.entries.items()}
 
     def run(self, key):
+        failures = 0
         while not self.stop.is_set():
             try:
                 self.refresh(key)
+                failures = 0
                 wait = INTERVALS[key]
-            except Exception:
+            except Exception as error:
                 # A failed source must neither replace a good snapshot nor stop the worker.
                 with self.lock:
                     self.failed.add(key)
                 wait = 45
+                # Retry only read-only CRM feeds on transport failures. Keep checkout
+                # disabled until a fresh catalog passes validation and is saved.
+                if (key in ('catalog', 'hours', 'resort')
+                        and isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError))
+                        and not isinstance(error, urllib.error.HTTPError)):
+                    wait = (2, 8, 45)[min(failures, 2)]
+                failures += 1
             self.stop.wait(wait)
 
     def start(self):

@@ -122,6 +122,42 @@ class LocalCatalog(unittest.TestCase):
             self.assertRaises(OSError, self.service.refresh, 'limits')
         self.assertTrue(sync.Snapshot(profile(), self.directory).view()['limits']['data']['enabled'])
 
+    def test_quick_crm_recovery_does_not_enable_a_stale_catalog(self):
+        service = self.service
+        service.loaders['catalog'] = lambda: {'payment_mode': 'qr'}
+        service.refresh('catalog')
+        attempts = iter([TimeoutError(), ConnectionResetError(), TimeoutError(),
+                         {'payment_mode': 'disabled'}, sync.urllib.error.URLError('offline')])
+        seen = []
+
+        def load():
+            result = next(attempts)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        def wait(seconds):
+            entry = service.view()['catalog']
+            seen.append((seconds, entry['stale'], entry['data']['payment_mode']))
+            if len(seen) == 5:
+                service.stop.set()
+
+        service.loaders['catalog'] = load
+        with patch.object(service.stop, 'wait', wait):
+            service.run('catalog')
+        self.assertEqual(seen, [(2, True, 'qr'), (8, True, 'qr'), (45, True, 'qr'),
+                                (120, False, 'disabled'), (2, True, 'disabled')])
+
+    def test_quick_retries_exclude_http_errors_invalid_data_and_rent_quotes(self):
+        for key, error in [('catalog', sync.urllib.error.HTTPError('test', 429, '', {}, None)),
+                           ('catalog', ValueError()), ('rent', TimeoutError())]:
+            with self.subTest(key=key):
+                service = sync.Snapshot(profile(), self.directory)
+                with patch.object(service, 'refresh', side_effect=error), patch.object(
+                        service.stop, 'wait', side_effect=lambda _: service.stop.set()) as wait:
+                    service.run(key)
+                wait.assert_called_once_with(45)
+
     def test_read_while_upstream_blocked(self):
         self.service.loaders['rent'] = lambda: {'enabled': True}
         self.service.refresh('rent')
