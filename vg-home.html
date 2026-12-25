@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Воробьёвы горы · Услуги курорта</title>
   <link rel="icon" href="data:,">
-  <link rel="preload" href="/images/vg/centenary-hero-mobile.webp" as="image" media="(max-aspect-ratio: 5/4)">
+  <link rel="preload" href="/images/vg/centenary-hero.webp" as="image">
   <link rel="stylesheet" href="/vg-home.css">
 </head>
 <body data-catalog-only="true">
@@ -14,20 +14,10 @@
       <button id="back" data-action="home" hidden><i data-lucide="chevron-left"></i>На главную</button>
       <div id="date"></div>
       <button id="brand" data-action="home" aria-label="Воробьёвы горы, на главную"><img src="/images/vg/centenary-wordmark.webp" alt="Воробьёвы горы"></button>
-      <div id="clock"><i data-lucide="clock-3"></i><time></time></div>
+      <div id="clock"><div id="weather"><i data-lucide="cloud"></i><span>— °C</span></div><time></time></div>
     </header>
     <section id="home">
-      <div class="hero">
-        <picture>
-          <source media="(max-aspect-ratio: 5/4)" srcset="/images/vg/centenary-hero-mobile.webp">
-          <img src="/images/vg/centenary-hero.webp" alt="">
-        </picture>
-        <nav>
-          <button data-action="map"><i data-lucide="map-pin"></i>Карта курорта</button>
-          <button data-action="hours" hidden><i data-lucide="clock-3"></i>Часы работы</button>
-          <div id="weather"><i data-lucide="cloud"></i><span>— °C</span></div>
-        </nav>
-      </div>
+      <div class="hero"><img src="/images/vg/centenary-hero.webp" alt=""></div>
       <div class="cards">
         <button data-action="pass"><img src="/images/vg/centenary-skipass.webp" alt=""><i data-lucide="ticket"></i>Скипасс<b><i data-lucide="chevron-right"></i></b></button>
         <button data-action="storage"><img src="/images/vg/centenary-lockers.webp" alt=""><i data-lucide="lock-keyhole"></i>Хранение<b><i data-lucide="chevron-right"></i></b></button>
@@ -35,6 +25,16 @@
         <button data-action="tickets"><img src="/images/vg/cableway-vg.webp" alt=""><i data-lucide="cable-car"></i>Канатная дорога<b><i data-lucide="chevron-right"></i></b></button>
         <button data-action="rates"><img src="/images/vg/tariffs.webp" alt=""><i data-lucide="tag"></i>Тарифы<b><i data-lucide="chevron-right"></i></b></button>
       </div>
+      <section id="resortPanel" aria-label="На курорте">
+        <div id="resortBoard">
+          <section class="trails"><h2><i data-lucide="mountain-snow"></i>Трассы</h2><ul><li class="empty">Обновляем…</li></ul></section>
+          <section class="lifts"><h2><i data-lucide="cable-car"></i>Подъёмники</h2><ul><li class="empty">Обновляем…</li></ul></section>
+        </div>
+        <nav aria-label="Информация о курорте">
+          <button data-action="hours" aria-haspopup="dialog"><i data-lucide="clock-3"></i>Часы работы<b><i data-lucide="chevron-right"></i></b></button>
+          <button data-action="map" aria-haspopup="dialog"><i data-lucide="map"></i>Карта курорта<b><i data-lucide="chevron-right"></i></b></button>
+        </nav>
+      </section>
     </section>
     <section id="inside" hidden></section>
     <footer>

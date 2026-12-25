@@ -3,7 +3,7 @@
 Only published catalog fields are cached. Per-source atomic files allow a
 working catalog to survive a restart, a failed sync or a widget outage.
 """
-from datetime import date
+from datetime import date, timedelta
 import hashlib
 import json
 import math
@@ -18,7 +18,7 @@ import vg_public
 
 RENT = 'https://stkvg.ru/api/v1/widget/catalog/rent'
 QUOTE = 'https://stkvg.ru/api/v1/widget/quote'
-INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 90, 'tickets': 120, 'hours': 60}
+INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 1, 'tickets': 120, 'hours': 60}
 
 
 def post(url, payload, headers=None):
@@ -26,7 +26,7 @@ def post(url, payload, headers=None):
     req = urllib.request.Request(url, data=json.dumps(payload).encode(),
                                  headers={'Accept': 'application/json', 'Content-Type': 'application/json',
                                           **(headers or {})})
-    with client.open(req, timeout=10) as response:
+    with client.open(req, timeout=3 if url.endswith('/resort-map') else 10) as response:
         return json.loads(response.read(3_000_000))
 
 
@@ -36,33 +36,51 @@ def terminal_api(server):
     return server.BACKEND_API_BASE_URL + '/api/v1/tickets/terminal/'
 
 
+def time_ranges(hours):
+    if hours is None:
+        return None
+    if not isinstance(hours, list) or len(hours) > 24:
+        raise ValueError('Invalid intervals')
+    windows = []
+    previous_end = '00:00'
+    for row in hours:
+        start, end = row['start'], row['end']
+        time.strptime(start, '%H:%M')
+        if end != '24:00':
+            time.strptime(end, '%H:%M')
+        if len(start) != 5 or len(end) != 5 or not previous_end <= start < end:
+            raise ValueError('Invalid opening hours')
+        windows.append(start + '–' + end)
+        previous_end = end
+    return windows
+
+
 def load_hours(server):
     data = post(terminal_api(server) + 'opening-hours', {'terminal_code': server.TERMINAL_CODE})['data']
     today = date.fromisoformat(data['today']).isoformat()
     result = {'today': today}
     for key in ('resort', 'school', 'rent'):
-        if key not in data['days'][today]:
-            continue
-        hours = data['days'][today][key]
-        if hours is None:
-            result[key] = 'Работает'
-            continue
-        windows = []
-        for row in hours:
-            start, end = row['start'], row['end']
-            time.strptime(start, '%H:%M')
-            if end != '24:00':
-                time.strptime(end, '%H:%M')
-            if len(start) != 5 or len(end) != 5 or start >= end:
-                raise ValueError('Invalid opening hours')
-            windows.append(start + '–' + end)
-        result[key] = ', '.join(windows) or 'Закрыто'
+        if key in data['days'][today]:
+            intervals = time_ranges(data['days'][today][key])
+            result[key] = 'Работает' if intervals is None else ', '.join(intervals) or 'Закрыто'
     return result
 
 
 def load_resort(server):
-    response = post(terminal_api(server) + 'resort-map', {'terminal_code': server.TERMINAL_CODE})
-    return vg_public.resort(response['data'])
+    # One response for both the live board and the open calendar. Never combine
+    # yesterday's calendar with today's lifts or turn missing days into "open".
+    data = post(terminal_api(server) + 'resort-map', {
+        'terminal_code': server.TERMINAL_CODE, 'include_schedule': True,
+    })['data']
+    plan = vg_public.resort(data)
+    schedule = data['schedule']
+    today = date.fromisoformat(schedule['today'])
+    if schedule['timezone'] != 'Europe/Moscow' or len(schedule['days']) != 30:
+        raise ValueError('Unexpected resort calendar')
+    dates = [(today + timedelta(days=i)).isoformat() for i in range(30)]
+    plan['today'] = dates[0]
+    plan['days'] = {key: time_ranges(schedule['days'][key]) for key in dates}
+    return plan
 
 
 def load_catalog(server):
@@ -216,6 +234,12 @@ class Snapshot:
         raw = json.dumps(data, sort_keys=True).encode()
         entry = {'data': data, 'key': key, 'scope': self.scope, 'updated': int(time.time()),
                  'checksum': hashlib.sha256(raw).hexdigest()}
+        # Heartbeats only refresh memory. Persist a changed map, not a file per second.
+        with self.lock:
+            if key == 'resort' and self.entries.get(key, {}).get('checksum') == entry['checksum']:
+                self.entries[key] = entry
+                self.failed.discard(key)
+                return
         self.directory.mkdir(exist_ok=True, parents=True)
         path = self.path(key)
         tmp = path.with_suffix('.tmp')
@@ -229,9 +253,11 @@ class Snapshot:
             self.failed.discard(key)
 
     def view(self):
+        now = time.time()
         with self.lock:
             return {k: {'data': v['data'], 'updated': v['updated'],
-                        'stale': k in self.failed or time.time()-v['updated'] > INTERVALS[k]+60}
+                        'stale': k in self.failed or not -1 <= now-v['updated'] <= (
+                            6 if k == 'resort' else INTERVALS[k]+60)}
                     for k, v in self.entries.items()}
 
     def run(self, key):
@@ -252,6 +278,8 @@ class Snapshot:
                         and isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError))
                         and not isinstance(error, urllib.error.HTTPError)):
                     wait = (2, 8, 45)[min(failures, 2)]
+                if key == 'resort':
+                    wait = (1, 2, 5, 10)[min(failures, 3)]
                 failures += 1
             self.stop.wait(wait)
 

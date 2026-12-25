@@ -133,6 +133,8 @@ class Kiosk(LocalOnly, server.TerminalHandler):
         return super().send_head()
 
     def do_GET(self):
+        if getattr(self.server, 'catalog_only', False) and self.path == '/api/vg/snapshot?only=resort':
+            return self.reply({'resort': self.server.snapshot.view().get('resort')})
         if getattr(self.server, 'catalog_only', False) and self.path == '/api/vg/snapshot':
             return self.reply(vg_payment.profile(self.server.snapshot.view(), getattr(self.server, 'checkout', None)))
         if getattr(self.server, 'catalog_only', False) and self.path in vg_public.SOURCES:

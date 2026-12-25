@@ -44,7 +44,7 @@ async function weather() {
   $('#weather').innerHTML = Number.isFinite(temp)
     ? icon(Object.hasOwn(icons, data.condition) ? icons[data.condition] : 'cloud') +
       '<span>' + (temp > 0 ? '+' : '') + temp + ' °C</span>'
-    : icon('cloud-off') + '<small>Нет данных о погоде</small>';
+    : icon('cloud-off') + '<span>— °C</span>';
   lucide.createIcons();
 }
 
@@ -53,7 +53,6 @@ async function syncLocal() {
   const update = await get('/api/vg/snapshot', {signal:AbortSignal.timeout(3000)});
   if (!update.unavailable) snapshot = update;
   else for (const item of Object.values(snapshot)) item.stale = true;
-  $('nav [data-action="hours"]').hidden = !hoursRows();
   const ticketsOff = snapshot.catalog?.data.ticket_section_enabled === false ||
     snapshot.tickets?.data.sections.length === 0;
   $('.cards [data-action="tickets"]').hidden = ticketsOff;
@@ -62,17 +61,104 @@ async function syncLocal() {
     else refreshTickets();
   }
   if (waitingView && !dialog.open) openView(waitingView);
-  if (screenName === 'map') refreshMapStatus();
   const ready = ['rates','catalog','limits','rent'].every(key => snapshot[key]);
   setTimeout(syncLocal, ready ? 15000 : 2000);
 }
 
-function hoursRows() {
-  const entry = snapshot.hours;
-  if (!entry || entry.stale || entry.data?.today !== today()) return '';
-  return Object.entries({resort:'Курорт', school:'Школа', rent:'Прокат'})
-    .filter(([key]) => entry.data[key])
-    .map(([key,label]) => '<p class="row"><b>'+label+'</b><span>'+esc(entry.data[key])+'</span></p>').join('');
+// Do not run the shopping/catalog refresh loop on a resort update. This feed is
+// entirely local: one background worker per kiosk contacts the CRM.
+let resortEntry, boardVersion;
+function currentResort() {
+  const age = Date.now()/1000 - resortEntry?.updated;
+  const plan = resortEntry?.data;
+  const fresh = !!plan?.enabled && !resortEntry.stale && age >= -1 && age < 7 && plan.today === today();
+  return {plan,fresh};
+}
+
+async function syncResort() {
+  try {
+    const next = await get('/api/vg/snapshot?only=resort',{signal:AbortSignal.timeout(1800),cache:'no-store'});
+    if (next.resort) resortEntry = next.resort;
+    else if (resortEntry) resortEntry.stale = true;
+    if (screenName === 'home') renderResort();
+  } finally {
+    setTimeout(syncResort,600);
+  }
+}
+
+function renderResort() {
+  const {plan,fresh} = currentResort();
+  const version = JSON.stringify([plan,fresh]);
+  if (boardVersion === version) return;
+  const group = (key,trail) => {
+    const list = $('#resortBoard .'+key+' ul');
+    const items = (plan?.[key] || []).slice();
+    const label = row => row.title.replace(/^(?:трасса|подъ[её]мник)\s+/iu,'');
+    items.sort((a,b)=>label(a).localeCompare(label(b),'ru',{numeric:true}));
+    list.style.setProperty('--count',Math.max(1,items.length));
+    const markup = items.map(row=>boardRow(row,trail,fresh)).join('') ||
+      '<li class="empty">'+(fresh?'Нет объектов':'Нет данных')+'</li>';
+    if (list.innerHTML !== markup) list.innerHTML = markup;
+  };
+  group('trails',true);
+  group('lifts',false);
+  if (dialog.open && $('#mapStatus')) refreshMapStatus();
+  if (dialog.open && $('#resortSchedule')) renderSchedule();
+  boardVersion = version;
+}
+
+const liftPaths = {
+  chair: '<path d="M2 5 22 2M8 4 5 9v5a2 2 0 0 0 2 2h6" /><circle cx="11" cy="7.5" r="1.8" fill="currentColor" stroke="none" /><path d="m10 11-1 2.5h6l3 5M11 21l9-2 2-1" stroke-width="2" />',
+  gondola: '<path d="M2 5 22 2M12 3.5V8M5 10 3 16v2a3 3 0 0 0 3 3h12a3 3 0 0 0 3-3v-2l-2-6a3 3 0 0 0-3-2H8a3 3 0 0 0-3 2ZM3 16h18M12 8v8" />',
+  surface: '<path d="M2 6 22 2M18 3l-5 10-6 2" /><circle cx="10" cy="7.5" r="1.8" fill="currentColor" stroke="none" /><path d="m9 11-1 4 4 1 1 3M9 11l3 1 3-3M3 22l16-4 2-2" stroke-width="2" />',
+  conveyor: '<path d="M3 17.5 19 12a2 2 0 1 1 1.3 3.8L4.4 21.3A2 2 0 0 1 3 17.5ZM7 16.3l1.2 3.6m3.1-5.1 1.2 3.6m3.1-5 1.2 3.4" /><circle cx="9.5" cy="4" r="1.8" fill="currentColor" stroke="none" /><path d="m10 7 1 4-2 2m2-2 3 .6.5 1.4M10 7l3 1 2-2" />',
+  other: '<path d="M2 5 22 2M5 8h14M8 4v4m8-5v5M10 8l-2 13h8L14 8M9 15h6" />'
+};
+function liftIcon(type) {
+  const shape = Object.hasOwn(liftPaths,type) ? liftPaths[type] : liftPaths.other;
+  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+shape+'</svg>';
+}
+
+function boardRow(item,trail,fresh) {
+  const grade = Object.hasOwn(difficulties,item.difficulty) ? item.difficulty : 'unrated';
+  const marker = trail ? '<i class="trailDot '+grade+'" role="img" aria-label="'+
+    (difficulties[grade] || 'Сложность не указана')+'"></i>' : liftIcon(item.type);
+  const title = trail ? item.title : item.title.replace(/^подъ[её]мник\s+(?=\S)/iu,'');
+  const kind = !trail && Object.hasOwn(liftKinds,item.type) ? liftKinds[item.type] : '';
+  const labels = {open:trail?'Открыта':'Работает',closed:trail?'Закрыта':'Закрыт',planned:'Скоро',maintenance:'Сервис'};
+  const state = fresh && Object.hasOwn(labels,item.status) ? item.status : 'unknown';
+  const hours = fresh && item.hours ? '<small>'+esc(item.hours)+'</small>' : '';
+  return '<li>'+marker+'<div class="objectName"><div>'+esc(title)+
+    (kind ? ' <span>'+esc(kind)+'</span>' : '')+'</div>'+hours+'</div><span class="state '+state+'">'+
+    (labels[state] || (fresh?'Уточняется':'Нет данных'))+'</span></li>';
+}
+
+function renderSchedule() {
+  const panel = $('#resortSchedule');
+  const {plan,fresh} = currentResort();
+  if (!fresh || !plan.days) {
+    panel.innerHTML = '<p class="pane">График временно недоступен. Данные обновятся автоматически.</p>';
+    return;
+  }
+  const dates = Object.keys(plan.days).sort();
+  const full = clock({day:'numeric',month:'long',year:'numeric'});
+  const short = clock({day:'numeric',month:'short'});
+  const week = clock({weekday:'short'});
+  const noon = key => new Date(key+'T12:00:00+03:00');
+  const caption = key => full.format(noon(key)).replace(/\s*г\.$/,'');
+  const rows = dates.map((key,i)=>{
+    const date = noon(key), windows = plan.days[key];
+    const weekend = [0,6].includes(date.getUTCDay());
+    const hours = windows === null ? 'Работает' : windows.map(esc).join('<br>') || 'Закрыто';
+    const style = windows === null ? 'untimed' : !windows.length ? 'closed' : windows.length>1 ? 'splitHours' : '';
+    return '<li class="resortDay'+(weekend?' weekend':'')+'"'+(!i?' aria-current="date"':'')+'>'+
+      '<span class="dow">'+week.format(date)+'</span><time datetime="'+esc(key)+'">'+
+      (i ? short.format(date).replace(/\.$/,'') : 'Сегодня')+'</time><b class="'+style+'">'+hours+'</b></li>';
+  });
+  panel.innerHTML = '<div class="resortRange">'+icon('calendar-days')+caption(dates[0])+' — '+
+    caption(dates[dates.length-1])+'<small>Время московское</small></div><div class="resortDays"><ul>'+
+    rows.slice(0,15).join('')+'</ul><ul>'+rows.slice(15).join('')+'</ul></div>';
+  lucide.createIcons();
 }
 
 function showStatus(keys) {
@@ -165,7 +251,7 @@ function mapRow(item, trail, fresh) {
     .filter(Boolean).join(' · ');
   const labels = {open:trail?'Открыта':'Открыт',closed:trail?'Закрыта':'Закрыт',planned:'Планируется',maintenance:'Обслуживание'};
   const state = fresh && Object.hasOwn(labels,item.status) ? item.status : 'unknown';
-  const marker = trail ? '<i class="trailDot '+(grade || '')+'"></i>' : icon('cable-car');
+  const marker = trail ? '<i class="trailDot '+(grade || '')+'"></i>' : liftIcon(item.type);
   return '<li><div class="mapName">'+marker+esc(name)+'</div><span class="state '+state+'">'+
     (labels[state] || (fresh?'Уточняется':'Нет данных'))+'</span>'+
     (detail ? '<p>'+esc(detail)+'</p>' : '')+'</li>';
@@ -174,12 +260,7 @@ function mapRow(item, trail, fresh) {
 function refreshMapStatus() {
   const target = $('#mapStatus');
   if (!target) return;
-  const entry = snapshot.resort, plan = entry?.data;
-  const age = Date.now()/1000 - entry?.updated;
-  const fresh = !!entry && !entry.stale && age >= -60 && age < 180 && localDate.format(new Date(entry.updated*1000))===today();
-  const version = String(entry?.updated)+'/'+fresh;
-  if (target.dataset.version === version) return;
-  target.dataset.version = version;
+  const {plan,fresh} = currentResort();
   if (!plan?.enabled || !(plan.trails.length || plan.lifts.length)) {
     target.innerHTML = '<p class="pane">Статусы трасс и подъёмников пока недоступны.</p>';
     return;
@@ -192,12 +273,12 @@ function refreshMapStatus() {
 }
 
 function mapView() {
-  inside.innerHTML = '<div class="mapView">'+title('Карта курорта',
-    '<div class="tools"><button id="out" aria-label="Отдалить">'+icon('minus')+'</button>' +
-    '<button id="reset" aria-label="Вся карта">'+icon('maximize')+'</button>' +
-    '<button id="in" aria-label="Приблизить">'+icon('plus')+'</button></div>') +
-    '<div id="mapCanvas"><img src="/images/vg/resort-map.webp" alt="Схема трасс и объектов курорта Воробьёвы горы"></div>' +
-    '<div id="mapStatus" aria-live="polite"></div></div>';
+  modal('Карта курорта',
+    '<div id="mapCanvas"><img src="/images/vg/resort-map.webp" draggable="false" alt="Схема трасс и объектов курорта Воробьёвы горы"></div>'+
+    '<div class="tools">'+icon('hand')+'<span>Разведите два пальца,<br>чтобы приблизить карту</span>'+
+    '<button id="reset">'+icon('maximize')+' Вся карта</button><button id="out" aria-label="Отдалить">'+icon('minus')+'</button>'+
+    '<output id="mapPercent" aria-label="Масштаб">100%</output><button id="in" aria-label="Приблизить">'+icon('plus')+'</button></div>'+
+    '<details class="mapDetails"><summary>Трассы и подъёмники</summary><div id="mapStatus" aria-live="polite"></div></details>');
   refreshMapStatus();
   const box = $('#mapCanvas'), img = $('#mapCanvas img');
   const pointers = new Map();
@@ -210,9 +291,15 @@ function mapView() {
     img.style.transform = 'translate('+x+'px,'+y+'px) scale('+zoom+')';
     $('#out').disabled = $('#reset').disabled = zoom === 1;
     $('#in').disabled = zoom >= 4;
+    $('#mapPercent').textContent = Math.round(100*zoom)+'%';
   }
-  $('#in').onclick = () => { zoom = scale(zoom+.5); paint(); };
-  $('#out').onclick = () => { zoom = scale(zoom-.5); paint(); };
+  function step(next) {
+    const ratio = scale(next)/zoom;
+    x *= ratio; y *= ratio; zoom = scale(next);
+    paint();
+  }
+  $('#in').onclick = () => step(zoom+.5);
+  $('#out').onclick = () => step(zoom-.5);
   $('#reset').onclick = () => { zoom = 1; paint(); };
 
   function focus() {
@@ -239,6 +326,10 @@ function mapView() {
     paint();
   };
   box.onpointerup = box.onpointercancel = box.onlostpointercapture = e => pointers.delete(e.pointerId);
+  box.onwheel = e => {
+    e.preventDefault();
+    step(zoom*Math.exp(-e.deltaY*.003));
+  };
   img.onload = () => { if (box.isConnected) paint(); };
   paint();
 }
@@ -412,6 +503,7 @@ function openView(name, amount) {
   inside.hidden = $('#back').hidden = start;
   $('#status').textContent = '';
   if (start) {
+    renderResort();
     clearTimeout(idle);
     return;
   }
@@ -419,9 +511,7 @@ function openView(name, amount) {
   const catalog = snapshot.catalog?.data;
   const data = snapshot.rates?.data;
   showStatus(needed[name] || []);
-  if (name === 'map') {
-    mapView();
-  } else if (name === 'tickets') {
+  if (name === 'tickets') {
     refreshTickets();
   } else if (name === 'rates') {
     if (!catalog || !data) waitingView = name;
@@ -446,7 +536,12 @@ document.addEventListener('click', event => {
   const button = event.target.closest('button[data-action]');
   if (!button || button.disabled) return;
   const {action,value} = button.dataset;
-  if (action === 'hours') return modal('Сегодня на курорте', hoursRows());
+  if (action === 'hours') {
+    modal('Часы работы курорта','<section id="resortSchedule"></section>');
+    renderSchedule();
+    return;
+  }
+  if (action === 'map') return mapView();
   if (action === 'close') return dialog.close();
   if (action === 'topup' && screenName==='storage' && selected) return skipass.topup(selected);
   if (['sum','plus','minus'].includes(action)) {
@@ -472,6 +567,7 @@ document.addEventListener('keydown', e => {
 tick();
 setInterval(tick,1000);
 syncLocal();
+syncResort();
 get('/vg-rates.json').then(data => { savedRates = data; });
 weather();
 setInterval(weather,600000);

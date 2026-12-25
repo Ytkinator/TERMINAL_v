@@ -1,5 +1,6 @@
 import json
 import tempfile
+from datetime import date, timedelta
 import threading
 import unittest
 from pathlib import Path
@@ -72,16 +73,52 @@ class LocalCatalog(unittest.TestCase):
         self.directory = Path(folder.name)
         self.service = sync.Snapshot(profile(), self.directory)
 
+    def schedule(self):
+        today = date(2026, 12, 25)
+        return {'today': today.isoformat(), 'timezone': 'Europe/Moscow',
+                'days': {(today + timedelta(days=n)).isoformat(): None for n in range(30)}}
+
+    @patch.object(sync, 'post')
+    def test_calendar_changes_reach_memory_and_disk_together(self, post):
+        days = self.schedule()
+        entry = {'schedule': days, 'trails': [], 'lifts': [
+            {'title': 'Канатная дорога', 'enabled': True, 'type': 'gondola', 'status': 'open'}]}
+        post.return_value = {'data': entry}
+        days['days']['2026-12-26'] = []
+        days['days']['2026-12-27'] = [{'start': '10:00', 'end': '24:00'}]
+        self.service.refresh('resort')
+        view = self.service.view()['resort']['data']
+        self.assertIsNone(view['days']['2026-12-25'])
+        self.assertEqual(view['days']['2026-12-26'], [])
+        self.assertEqual(view['days']['2026-12-27'], ['10:00–24:00'])
+        self.assertIn('2027-01-23', view['days'])
+        with patch.object(sync.os, 'replace') as write:
+            self.service.refresh('resort')
+            write.assert_not_called()
+        entry['lifts'][0]['status'] = 'closed'
+        days['days']['2026-12-27'] = []
+        self.service.refresh('resort')
+        current = sync.Snapshot(profile(), self.directory).view()['resort']['data']
+        self.assertEqual(current['days']['2026-12-27'], [])
+        self.assertEqual(current['lifts'][0]['status'], 'closed')
+        days['days'].pop('2027-01-23')
+        self.assertRaises(ValueError, self.service.refresh, 'resort')
+        self.assertEqual(self.service.view()['resort']['data'], current)
+        with patch.object(sync.time, 'time', return_value=sync.time.time()+10):
+            self.assertTrue(self.service.view()['resort']['stale'])
+        entry.pop('schedule')
+        self.assertRaises(KeyError, self.service.refresh, 'resort')
+
     @patch.object(sync.vg_public, 'read', side_effect=TimeoutError())
     @patch.object(sync, 'post')
     def test_resort_uses_crm_and_clears_an_empty_map(self, post, read):
-        post.return_value = {'data': {'trails': [{'enabled': True, 'title': 'А', 'vertical_drop_m': 50}], 'lifts': []}}
+        post.return_value = {'data': {'schedule': self.schedule(), 'trails': [{'enabled': True, 'title': 'А', 'vertical_drop_m': 50}], 'lifts': []}}
         self.service.refresh('resort')
         post.assert_called_once_with('https://vg-admin.eskimos.ski/api/v1/tickets/terminal/resort-map',
-                                     {'terminal_code': profile().TERMINAL_CODE})
+                                     {'terminal_code': profile().TERMINAL_CODE, 'include_schedule': True})
         self.assertEqual(self.service.view()['resort']['data']['trails'][0]['vertical_drop_m'], 50)
         self.assertNotIn(profile().TERMINAL_CODE, self.service.path('resort').read_text())
-        post.return_value = {'data': {'trails': [], 'lifts': []}}
+        post.return_value = {'data': {'schedule': self.schedule(), 'trails': [], 'lifts': []}}
         self.service.refresh('resort')
         self.assertEqual(self.service.view()['resort']['data']['trails'], [])
         other = profile()

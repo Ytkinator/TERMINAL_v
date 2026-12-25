@@ -15,15 +15,20 @@ const base = 'http://localhost:19998';
       lifts:[{title:'Подъёмник К4',type:'conveyor',description:'С галереей',capacity_per_hour:450,status:'closed'},
         {title:'К5',type:'chair',status:'unknown',description:'<img onerror=alert()>'}]};
     const date='2026-12-15', weekend='2026-12-16';
-    let serial=0;
-    const entry=data=>({data,updated:Date.parse('2026-12-15T12:00:00Z')/1000 + (++serial)/100,stale:offline});
+    resort.today = date;
+    resort.days = Object.fromEntries(Array.from({length:30},(_,i)=>[
+      new Date(Date.parse(date)+86400000*i).toISOString().slice(0,10),i ? null : ['09:00–16:30','17:00–23:00']
+    ]));
+    resort.days[weekend] = [];
+    let now=Date.parse('2026-12-15T12:00:00Z')/1000;
+    const entry=data=>({data,updated:now,stale:offline});
     const fakeItem = {id:'1',name:'Тест', price:125, day_type:'weekday', age:'adult'};
     const catalog_config = {buttons:['tickets','skipass_topups'].map(type => ({type, sections:[
       {groups:[{items:type==='tickets'?[0,1,2].map(n=>({id:String(n+1),price:800+n})):[fakeItem, {...fakeItem,age:'child',price:100}]}]}
     ]}))};
     page.on('pageerror', e => errors.push(e.message));
     page.setDefaultTimeout(4500);
-    await page.route('**/*', route => {
+    await page.route('**/*', async route => {
       const req = route.request();
       const url = new URL(req.url());
       const file = url.pathname;
@@ -34,6 +39,7 @@ const base = 'http://localhost:19998';
       if (!file.startsWith('/api/')) {
         return route.fulfill({path:path.join(__dirname,'..',file === '/' ? 'vg-home.html' : file)});
       }
+      if (file==='/api/vg/snapshot') now=await page.evaluate(()=>Date.now()/1000);
       const endpoints = {
         '/api/vg/weather':{degrees:-3.8,condition:'cloudy'},
         '/api/vg/reader':reading ? {state:'read',card_number:'0000ABCD'} : {state:'waiting'},
@@ -61,9 +67,14 @@ const base = 'http://localhost:19998';
     await page.locator('#weather span').filter({hasText:'-4 °C'}).waitFor();
     assert.match(await page.innerText('#clock'),/\d\d:\d\d/);
     assert.equal(await page.locator('nav button').count(),2);
+    await page.locator('#resortBoard .trails .open').waitFor();
     await action('hours');
-    assert.match(await page.innerText('#dialog'), /09:00–16:30, 17:00–23:00/);
+    assert.equal(await page.locator('.resortDay').count(),30);
+    assert.match(await page.innerText('#dialog'), /09:00–16:30\s+17:00–23:00/);
     assert.match(await page.innerText('#dialog'), /Закрыто/);
+    resort.days[weekend] = ['08:30–24:00'];
+    await page.locator('.resortDay').filter({hasText:'08:30–24:00'}).waitFor();
+    assert.equal(await page.locator('.resortDay time').last().getAttribute('datetime'),'2027-01-13');
     await action('close');
     assert.equal(await page.locator('.cards [data-action="tickets"]').count(),1);
     assert.match(await page.innerText('footer'),/Система автоматизации Eskimos.ski/);
@@ -76,7 +87,7 @@ const base = 'http://localhost:19998';
     assert(await photos.evaluateAll(images => images.every(i => i.naturalWidth && i.clientWidth && i.clientHeight)));
     for (const name of ['pass','storage','rent','tickets','map','rates']) {
       await action(name);
-      await page.locator('h1').waitFor();
+      await page.locator(name==='map'?'dialog[open] #modalTitle':'h1').waitFor();
       assert(await page.locator('#inside').evaluate(el => el.scrollHeight===el.clientHeight && el.scrollWidth===el.clientWidth));
       if (name==='pass') assert.match(await page.innerText('.passGroups'),/125/);
       if (name==='tickets') {
@@ -152,6 +163,7 @@ const base = 'http://localhost:19998';
         await tap('.close');
       }
       if (name==='map') {
+        await tap('.mapDetails summary');
         assert.equal(await page.locator('[data-point],.mapLinks').count(),0);
         await page.locator('#mapCanvas img').evaluate(image => image.decode());
         assert(await page.locator('#mapCanvas').evaluate(el=>Math.abs(el.clientHeight-el.querySelector('img').clientHeight)<2));
@@ -188,7 +200,6 @@ const base = 'http://localhost:19998';
         await tap('#in');
         assert.match(await page.locator('#mapCanvas img').evaluate(el=>el.style.transform), /scale\(1.5\)/);
         resort.trails[0].status = 'closed';
-        await page.clock.fastForward(16000);
         await page.locator('.mapLists .state').first().filter({hasText:'Закрыта'}).waitFor();
         assert.match(await page.locator('#mapCanvas img').evaluate(el=>el.style.transform), /scale\(1.5\)/);
         await tap('#reset');
@@ -232,7 +243,7 @@ const base = 'http://localhost:19998';
         assert.match(await rows.innerText(),/175/);
         fakeItem.price=125;
       }
-      await tap('#back');
+      await tap(name==='map'?'dialog .close':'#back');
     }
     await action('storage');
     assert.match(await page.innerText('output'),/100/);
@@ -243,9 +254,10 @@ const base = 'http://localhost:19998';
     offline=true;
     await page.reload({waitUntil:'networkidle'});
     await action('map');
+    await tap('.mapDetails summary');
     assert.doesNotMatch(await page.innerText('#mapStatus'),/Открыта|Закрыт|Сегодня на горе/);
     assert.match(await page.innerText('#mapStatus'),/Свежих статусов нет/);
-    await tap('#back');
+    await action('close');
     await action('storage');
     assert.match(await page.innerText('#status'),/Данные на/);
     await tap('#back');
@@ -266,9 +278,38 @@ const base = 'http://localhost:19998';
     ticketsEnabled=true;
     await page.clock.fastForward(16000);
     await page.locator('.cards [data-action=tickets]').waitFor();
+    // Recover on the same screen, including the 5 + 4 portrait layout.
+    assert.equal(await page.locator('#resortBoard .open').count(),0);
+    offline=false;
+    resort.trails=['1А','1В','3','3А','3В'].map((id,i)=>({
+      title:'Трасса '+id, status:'open', difficulty:['black','green','red','black','green'][i]
+    }));
+    resort.lifts=['chair','conveyor','surface','gondola'].map((type,i)=>({
+      title:'Подъёмник К'+(i+1),status:'open',type,hours:'10:00–18:00'
+    }));
+    await page.locator('#resortBoard .lifts .open').nth(3).waitFor();
+    assert.equal(await page.locator('#resortBoard .green').count(),2);
+    assert.equal(await page.locator('#resortBoard .lifts li svg').count(),4);
+    for(const viewport of [{width:768,height:1366},{width:1080,height:1920}]){
+      await page.setViewportSize(viewport);
+      assert(await page.locator('#resortBoard ul,#resortPanel nav button').evaluateAll(nodes=>
+        nodes.length===4 && nodes.every(n=>n.scrollWidth<=n.clientWidth+1 && n.scrollHeight<=n.clientHeight+1)));
+    }
+    const gondola=page.locator('#resortBoard .lifts li').filter({hasText:'Гондольный'});
+    resort.lifts[3].status='closed';
+    resort.lifts[3].hours='09:00–11:00';
+    await gondola.locator('.closed').waitFor();
+    assert.match(await gondola.innerText(),/09:00–11:00/);
     await page.route('**/api/**',route=>route.abort());
+    await gondola.locator('.unknown').waitFor();
+    assert.doesNotMatch(await gondola.innerText(),/09:00–11:00/);
     for (const name of ['pass','storage','rent','tickets','rates','map']) {
       await page.evaluate(n=>document.querySelector('#home [data-action="'+n+'"]').click(),name);
+      if (name==='map') {
+        assert(await page.isVisible('dialog #mapCanvas'));
+        await action('close');
+        continue;
+      }
       assert(await page.isVisible('#inside h1'));
       assert(!await page.isVisible('#inside .loading'));
       await tap('#back');
