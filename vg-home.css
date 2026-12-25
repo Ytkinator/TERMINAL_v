@@ -353,6 +353,32 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
 .checkoutState svg{height:3.6rem;width:3.6rem;color:var(--blue);stroke-width:1.6}
 .checkoutState .lucide-circle-check{color:#14855a}
 .checkoutState .lucide-circle-alert{color:var(--orange)}
+.deliveryText{display:grid;text-align:center;gap:.32rem;overflow-wrap:anywhere}
+.deliveryText b{color:var(--blue)}
+.deliveryText strong{font-size:1.13rem;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.deliveryText code{font-size:.87rem;letter-spacing:.04em}
+.deliveryText p{margin-top:.28rem}
+.deliveryNav{display:grid;grid-template-columns:1fr 1fr;gap:.7rem}
+dialog:has(.rentContact){width:min(95vw,46rem)}
+.rentContact{display:grid;gap:1rem}
+.rentContact p{color:#34567e}
+.rentFields{display:grid;grid-template-columns:1fr 1fr;gap:1rem}
+.rentFields label{display:grid;gap:.3rem;min-width:0;font-weight:650}
+.rentFields label>input,.rentFields label>span{display:flex;align-items:center;gap:.35rem;border:2px solid var(--line);border-radius:.7rem;padding:.7rem}
+.rentFields label:focus-within>input,.rentFields label:focus-within>span{border-color:var(--blue);box-shadow:0 0 0 3px var(--ice)}
+.rentFields input{min-width:0;width:100%;font:inherit;color:inherit;outline:0;border:none;padding:0;user-select:text}
+.rentKeys{display:grid;gap:.35rem;background:var(--ice);border-radius:1rem;padding:.6rem}
+.rentKeys>div{display:flex;justify-content:center;gap:.3rem}
+.rentKeys button{background:white;border-radius:.48rem;min-height:clamp(48px,3rem,80px);box-shadow:0 2px var(--line);flex:1;max-width:9%}
+.rentKeys button[data-key=" "],.rentKeys button[data-key="phone"]{max-width:none;flex:3}
+.rentKeys button[data-key="phone"]{background:var(--blue);color:white}
+.rentKeys.digits button{max-width:24%}
+.rentContact .orderActions{margin:0;grid-template-columns:1fr 2.45fr}
+.rentContact .orderActions button{padding-inline:.4rem;font-size:1rem}
+@media(max-height:820px) {
+ dialog:has(.rentContact){padding-block:1rem}
+ .rentContact{gap:.7rem}
+}
 @media (min-aspect-ratio:5/4){
  dialog:has(.checkoutQR){width:min(90vw,44rem)}
  .checkout:has(.checkoutQR){grid-template-columns:1fr 1fr;align-items:center}
@@ -421,6 +447,7 @@ dialog:has(.checkout) h2{width:100%;font-size:1.48rem;letter-spacing:-.03em}
 .tripTotal p{color:#436283;font-weight:600}
 .tripTotal button{background:var(--orange);color:white;font-size:1.25rem;border-radius:.85rem;min-width:52%;min-height:3.55rem}
 .tripWarning,.cableRow p.tripWarning{color:#9e3a08;font-size:.92rem;font-weight:600}
+.tripHint{font-size:.87rem;color:#34567e}
 @media(max-aspect-ratio:2/3) {
  .cableRow{padding:1.26rem 0;font-size:1.17rem}
  .tripCount button{width:3.42rem;height:3.42rem}

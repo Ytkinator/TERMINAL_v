@@ -85,6 +85,53 @@ const rental = (() => {
       '</tbody></table><div class="row"><h2>Итого</h2><b class="price">'+rub(total())+'</b></div></div>';
   }
 
+  function contacts() {
+    modal('Кто получит снаряжение?', '<div class="rentContact">'+
+      '<p>По имени и телефону сотрудник найдёт ваш заказ. После оплаты заберите талон с кодом выдачи.</p>'+
+      '<div class="rentFields"><label>Имя<input id="guestName" placeholder="Ваше имя" autocomplete="off" '+
+      'inputmode="none" maxlength="100" spellcheck="false"></label><label>Телефон<span>+7 '+
+      '<input id="guestPhone" type="tel" placeholder="900 000 00 00" maxlength="10" inputmode="none" autocomplete="off"></span></label></div>'+
+      '<div class="rentKeys"></div><div class="orderActions"><button class="passSecondary" data-rent="review">К заказу</button>'+
+      '<button class="primary" data-rent="card" disabled>'+icon('credit-card')+'Оплатить картой · '+rub(total())+'</button></div></div>');
+    const name=$('#guestName'), phone=$('#guestPhone'), keys=$('.rentKeys'), pay=$('[data-rent=card]');
+    let active=name, latin=false;
+    const key=(value,caption=value)=>'<button data-key="'+value+'">'+caption+'</button>';
+    function keyboard(input) {
+      active=input;
+      const rows=active===phone?['123','456','789','0']:latin
+        ? ['QWERTYUIOP','ASDFGHJKL','ZXCVBNM'] : ['ЙЦУКЕНГШЩЗХЪ','ФЫВАПРОЛДЖЭ','ЯЧСМИТЬБЮЁ'];
+      keys.classList.toggle('digits',active===phone);
+      keys.innerHTML=rows.map((row,i)=>'<div>'+[...row].map(c=>key(c)).join('')+
+        (active===phone && i===3?key('delete','⌫'):'')+'</div>').join('')+
+        (active===name?'<div>'+key('switch',latin?'АБВ':'ABC')+key('-')+key(' ','Пробел')+
+        key('delete','⌫')+key('phone','К телефону')+'</div>':'');
+    }
+    function validate() {
+      phone.value=phone.value.replace(/\D/g,'').slice(0,10);
+      pay.disabled=!/^\p{L}[\p{L} ’'-]*$/u.test(name.value.trim()) || !/^\d{10}$/.test(phone.value);
+    }
+    for (const field of [name,phone]) {
+      field.onfocus=()=>keyboard(field);
+      field.oninput=validate;
+    }
+    keys.onpointerdown=e=>e.preventDefault();
+    keys.onclick=e=>{
+      const value=e.target.closest('button')?.dataset.key;
+      if (!value) return;
+      if (value==='phone') return phone.focus();
+      if (value==='switch') { latin=!latin; return keyboard(name); }
+      if (value==='delete') active.value=active.value.slice(0,-1);
+      else if (active.value.length<active.maxLength) active.value+=value;
+      validate();
+      active.focus();
+    };
+    name.focus();
+  }
+
+  document.addEventListener('close',event=>{
+    if (event.target===dialog && !dialog.open && dialog.querySelector('.rentContact')) dialog.replaceChildren();
+  },true);
+
   document.addEventListener('click',event=>{
     const button=event.target.closest('button[data-rent]');
     if (!model || !button || button.disabled || screenName!=='rent') return;
@@ -106,12 +153,20 @@ const rental = (() => {
     }
     if (rent==='review' && count()) {
       modal('Проверьте заказ','<div class="stack">'+recap()+
-        '<button class="primary action" data-rent="pay">'+icon('credit-card')+'К оплате · '+rub(total())+'</button>'+
+        '<button class="primary action" data-rent="pay">'+icon('credit-card')+
+        (model.catalog.pinpad_enabled?'Далее':'К оплате')+' · '+rub(total())+'</button>'+
         '<button class="passSecondary" data-action="close">Изменить заказ</button></div>');
     }
-    if (rent==='pay' && count()) {
-      if (kioskPayment.start({kind:'rent',amount:total(),pickup_date:model.date,duration_minutes:minutes(),
-        selection:selected().map(item=>({kind:item.kind,id:item.id,quantity:quantity(item)}))})) return;
+    if (['pay','card'].includes(rent) && count()) {
+      const device=snapshot.catalog?.data;
+      const card=device?.payment_mode==='acquiring' && device.pinpad_enabled && device.rental_card_enabled;
+      if (device && !snapshot.catalog.stale && model.catalog.payment_mode===device.payment_mode &&
+          model.catalog.payment_provider===device?.payment_provider && (card || (device.payment_mode==='qr' && rent==='pay'))) {
+        if (card && rent==='pay') return contacts();
+        const guest=card?{name:$('#guestName').value.trim(),phone:'+7'+$('#guestPhone').value}:{};
+        if (kioskPayment.start({kind:'rent',amount:total(),pickup_date:model.date,duration_minutes:minutes(),...guest,
+          selection:selected().map(item=>({kind:item.kind,id:item.id,quantity:quantity(item)}))})) return;
+      }
       paymentNotice('Оплата проката',recap(),'Снаряжение не забронировано.');
     }
   });

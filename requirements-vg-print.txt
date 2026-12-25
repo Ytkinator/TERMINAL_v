@@ -1,0 +1,4 @@
+# Main kiosk Python, not the isolated UPOS interpreter.
+qrcode==8.2
+Pillow>=10
+pywin32>=306; sys_platform == "win32"

@@ -1,0 +1,254 @@
+"""Private Windows x86 worker for Sber UPOS. Only the local checkout may start it.
+
+The kiosk can run under 64-bit Python. This file must also run standalone
+under isolated x86 Python with just the standard library, in the UPOS folder.
+"""
+import ctypes as ct
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+PURCHASE = 1
+RUB = 643
+MAX_MINOR = 1_000_000_000  # CRM limit, in kopecks
+UNKNOWN = ('uncertain', None)
+NO_DEBIT = ('declined', None)
+RRN = re.compile(r'(?!0{12})[0-9]{12}')
+TID = re.compile(r'(?!0{8})[0-9]{8}')
+
+
+class SberPinpad:
+    processor = 'sber'
+    requires_scan = True
+
+    def __init__(self, directory, python, terminal, printer):
+        self.directory = Path(directory)
+        self.python = Path(python)
+        self.terminal = terminal
+        self.printer = printer
+
+    @classmethod
+    def configured(cls, diagnostic=False):
+        if sys.platform != 'win32':
+            raise ValueError('Sber UPOS requires Windows')
+        if ct.sizeof(ct.c_void_p) != 4 and not os.getenv('SBER_PYTHON32'):
+            raise ValueError('Set SBER_PYTHON32 to a 32-bit python.exe')
+        device = cls(os.getenv('SBER_UPOS_DIR', ''), os.getenv('SBER_PYTHON32') or sys.executable,
+                     os.getenv('SBER_TERMINAL_ID', ''), os.getenv('SBER_SLIP_PRINTER', '').strip())
+        for path in (device.directory, device.python):
+            if not path.is_absolute() or path.drive.startswith('\\\\'):
+                raise ValueError('Set local absolute SBER_UPOS_DIR and SBER_PYTHON32 paths')
+        if not device.python.is_file() or device.python.name.lower() != 'python.exe':
+            raise ValueError('Check SBER_PYTHON32')
+        if any(not (device.directory / name).is_file()
+               for name in ('pilot_nt.dll', 'gate.dll', 'pinpad.ini')):
+            raise ValueError('Incomplete SBER_UPOS_DIR')
+        if not TID.fullmatch(device.terminal):
+            raise ValueError('Check SBER_TERMINAL_ID')
+        if not diagnostic and not device.printer:
+            raise ValueError('Set SBER_SLIP_PRINTER to the local slip printer')
+        return device
+
+    def invoke(self, action, minor=None):
+        # Do not pass .env, CRM credentials, card data or identifiers on the command line.
+        env = {k: v for k, v in os.environ.items() if k.upper() in {
+            'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PROGRAMDATA', 'LOCALAPPDATA', 'USERPROFILE', 'APPDATA'}}
+        request = dict(action=action, terminal=self.terminal, printer=self.printer, minor=minor)
+        try:
+            process = subprocess.run(
+                [str(self.python), '-I', '-B', '-S', str(Path(__file__).resolve())],
+                cwd=self.directory, env=env, input=json.dumps(request).encode('ascii'),
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                timeout=20 if action == 'check' else 125)
+            if len(process.stdout) <= 512:
+                result = json.loads(process.stdout)
+                if isinstance(result, dict):
+                    return result
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        # A terminated process says nothing about the bank's actual decision.
+        return {}
+
+    def check(self):
+        reply = self.invoke('check')
+        stage = reply.get('stage')
+        if stage not in ('ready', 'runtime', 'busy', 'driver', 'pinpad', 'identity', 'printer'):
+            stage = 'worker'
+        return {'connected': stage in ('ready', 'printer'), 'printer_ready': stage == 'ready', 'stage': stage}
+
+    def debit(self, minor):
+        if type(minor) is not int or not 1 <= minor <= MAX_MINOR:
+            return UNKNOWN
+        reply = self.invoke('purchase', minor)
+        if reply.get('stage') in ('runtime', 'busy', 'driver', 'pinpad', 'identity', 'printer'):
+            # The worker only emits these stages before entering card_authorize13.
+            print('[UPOS] Purchase not started:', reply['stage'], flush=True)
+            return NO_DEBIT
+        if reply.get('stage') != 'completed' or reply.get('minor') != minor:
+            return UNKNOWN
+        if reply.get('slip') == 'failed':
+            print('[UPOS] Slip printing failed. Check the printer and reconcile the slip.', flush=True)
+        reference = reply.get('reference')
+        if reply.get('outcome') == 'approved' and isinstance(reference, str) and RRN.fullmatch(reference):
+            return 'approved', reference
+        if reply.get('outcome') == 'declined' and reference is None:
+            return NO_DEBIT
+        return UNKNOWN
+
+
+# pilot_nt.h + paramsln.h, #pragma pack(1), Windows x86 cdecl.
+# The pointer is a 32-bit address. No DLL is loaded in the web process.
+class Answer13(ct.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ('operation', ct.c_int32), ('amount', ct.c_uint32), ('rcode', ct.c_char * 3),
+        ('message', ct.c_char * 16), ('card_type', ct.c_int32), ('check', ct.c_uint32),
+        ('auth_code', ct.c_char * 7), ('card_id', ct.c_char * 25), ('error', ct.c_int32),
+        ('date', ct.c_char * 20), ('number', ct.c_int32), ('own_card', ct.c_int32),
+        ('card_hash', ct.c_char * 41), ('track3', ct.c_char * 104), ('request_id', ct.c_uint32),
+        ('department', ct.c_uint32), ('rrn', ct.c_char * 13), ('currency', ct.c_uint32),
+        ('entry', ct.c_char), ('card_name', ct.c_char * 33), ('aid', ct.c_char * 33),
+        ('error_text', ct.c_char * 128),
+    ]
+
+
+class Identity(ct.Structure):
+    _pack_ = 1
+    _fields_ = [('terminal', ct.c_char * 9), ('merchant', ct.c_char * 16)]
+
+
+def decision(code, answer, minor):
+    if (answer.operation, answer.amount, answer.currency, answer.error) != (PURCHASE, minor, RUB, code):
+        return UNKNOWN
+    if code == 0 and answer.rcode == b'00':
+        ref = answer.rrn.decode('ascii', 'replace')
+        return ('approved', ref) if RRN.fullmatch(ref) else UNKNOWN
+    # errors.h ERR_CANCEL and explicit matching host refusals only. In particular
+    # timeouts, reversal errors and duplicate transactions are never refusals.
+    if code == 2000 and answer.rcode in (b'', b'99') and not answer.rrn:
+        return NO_DEBIT
+    if code in (4405, 4451, 4454, 4455, 4457, 4458, 4461, 4462, 4465, 4475) and (
+            answer.rcode == str(code - 4400).encode('ascii').zfill(2)):
+        return NO_DEBIT
+    return UNKNOWN
+
+
+def function(library, name, returns, *args):
+    method = getattr(library, name)
+    method.argtypes = args
+    method.restype = returns
+    return method
+
+
+class SlipPrinter:
+    """Windows RAW spooler. Dedicated, preconfigured CP866 thermal printer."""
+    def __init__(self, name):
+        spool = ct.WinDLL('winspool.drv', winmode=0x800)  # System32
+        handle, text, uint = ct.c_void_p, ct.c_wchar_p, ct.c_uint32
+        self.handle = handle()
+        self.start = function(spool, 'StartDocPrinterW', uint, handle, uint, ct.POINTER(text))
+        self.write = function(spool, 'WritePrinter', ct.c_int, handle, ct.c_char_p, uint, ct.POINTER(uint))
+        self.end = function(spool, 'EndDocPrinter', ct.c_int, handle)
+        self.abort = function(spool, 'AbortPrinter', ct.c_int, handle)
+        self.close = function(spool, 'ClosePrinter', ct.c_int, handle)
+        open_printer = function(spool, 'OpenPrinterW', ct.c_int, text, ct.POINTER(handle), handle)
+        if not name or not open_printer(name, ct.byref(self.handle), None):
+            raise OSError('Printer unavailable')
+
+    def send(self, slip):
+        document = (ct.c_wchar_p * 3)('UPOS', None, 'RAW')
+        if not slip or not self.start(self.handle, 1, document):
+            return False
+        written = ct.c_uint32()
+        if not self.write(self.handle, slip, len(slip), ct.byref(written)) or written.value != len(slip):
+            self.abort(self.handle)
+            return False
+        return bool(self.end(self.handle))
+
+
+def print_slip(address, printer, kernel):
+    if not address:
+        return 'none'
+    try:
+        # UPOS owns the representation. Never parse a receipt as approval or
+        # persist its bytes in the application, the journal or the IPC response.
+        size = kernel.GlobalSize(address)
+        if 0 < size <= 65536:
+            slip = ct.string_at(address, size).split(b'\0', 1)[0]
+            if printer.send(slip):
+                return 'queued'
+    except (OSError, ValueError):
+        pass
+    finally:
+        kernel.GlobalFree(address)
+    return 'failed'
+
+
+def execute(driver, kernel, request, printer_factory=SlipPrinter):
+    # Resolve every required export before initiating any financial operation.
+    test = function(driver, '_TestPinpad', ct.c_int)
+    identify = function(driver, '_GetMerchantIdTerminalId', ct.c_int, ct.POINTER(Identity))
+    buy = function(driver, '_card_authorize13', ct.c_int, ct.c_void_p, ct.POINTER(Answer13))
+    identity = Identity()
+    if test() != 0:
+        return {'stage': 'pinpad'}
+    if identify(ct.byref(identity)) != 0 or identity.terminal != request['terminal'].encode('ascii'):
+        return {'stage': 'identity'}
+    try:
+        printer = printer_factory(request['printer'])
+    except OSError:
+        return {'stage': 'printer'}
+    try:
+        if request['action'] == 'check':
+            return {'stage': 'ready'}
+        minor = request['minor']
+        if request['action'] != 'purchase' or type(minor) is not int or not 1 <= minor <= MAX_MINOR:
+            raise ValueError()
+        answer = Answer13(operation=PURCHASE, amount=minor, currency=RUB)
+        try:
+            code = buy(None, ct.byref(answer))
+            outcome, reference = decision(code, answer, minor)
+        finally:
+            slip = print_slip(answer.check, printer, kernel)
+        return dict(stage='completed', outcome=outcome, reference=reference, minor=minor, slip=slip)
+    finally:
+        printer.close(printer.handle)
+
+
+def worker(request):
+    if sys.platform != 'win32' or ct.sizeof(ct.c_void_p) != 4 or not TID.fullmatch(request['terminal']):
+        return {'stage': 'runtime'}
+    kernel = ct.WinDLL('kernel32', use_last_error=True)
+    function(kernel, 'GlobalSize', ct.c_size_t, ct.c_void_p)
+    function(kernel, 'GlobalFree', ct.c_void_p, ct.c_void_p)
+    # A diagnostic under an administrator account must not race the kiosk service.
+    mutex = function(kernel, 'CreateMutexW', ct.c_void_p, ct.c_void_p, ct.c_int, ct.c_wchar_p)
+    ct.set_last_error(0)
+    lock = mutex(None, True, r'Global\EskimosVG-Sber-UPOS')
+    if not lock or ct.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        return {'stage': 'busy'}
+    # Process exit releases the named mutex even if the driver crashes.
+    directory = Path.cwd()
+    with os.add_dll_directory(str(directory)):
+        try:
+            driver = ct.CDLL(str(directory / 'pilot_nt.dll'))
+            done = function(driver, '_Done', None)
+        except (OSError, AttributeError):
+            return {'stage': 'driver'}
+        try:
+            return execute(driver, kernel, request)
+        finally:
+            done()
+
+
+if __name__ == '__main__':
+    try:
+        result = worker(json.loads(sys.stdin.buffer.read(4096)))
+    except Exception:
+        # Never output native exceptions, card fields, slips or diagnostics.
+        sys.exit(2)
+    print(json.dumps(result), flush=True)

@@ -47,6 +47,8 @@ const kioskPayment = (() => {
       conflict:['Настройки изменились','refresh-cw','Выберите услугу заново через пару минут.'],
       failed:['Не удалось завершить заказ','circle-alert','Если деньги списаны, не платите повторно. Обратитесь в кассу.'],
       unavailable:['Оплата недоступна','cloud-off','Не удалось получить ссылку. Попробуйте позже или обратитесь в кассу.'],
+      pinpad_unavailable:['Оплата картой недоступна','cloud-off','Банковский терминал не готов. Деньги не списаны. Обратитесь в кассу.'],
+      printer_unavailable:['Печать недоступна','printer','Принтер не готов. Деньги не списаны. Обратитесь в кассу.'],
       processing:['Оплата получена','clock','Заказ ещё обрабатывается. Не платите повторно. Если возникнут вопросы, обратитесь в кассу.'],
       review:['Нужно проверить оплату','circle-alert','Не платите повторно. Обратитесь в кассу для проверки заказа.']
     };
@@ -76,6 +78,73 @@ const kioskPayment = (() => {
     };
     session.clock=setInterval(tick,500);
     tick();
+  }
+
+  function showDelivery(session, index) {
+    const row=session.codes[index];
+    if (!row) return;
+    const rent=session.kind==='rent', count=session.codes.length;
+    const label=rent?'Код выдачи':'Билет '+(index+1)+' из '+count;
+    const qr=qrcode(0,'M');
+    qr.addData(row.code);
+    qr.make();
+    session.phase='end';
+    session.index=index;
+    render(session, rent?'Прокат оплачен':'Билеты готовы',
+      '<div class="checkoutQR"><img alt="'+label+'" src="'+qr.createDataURL(8,32)+'"></div>'+
+      '<div class="deliveryText"><b>'+label+'</b><strong>'+esc(row.title)+'</strong><code>'+
+      esc(row.code.replace(/^rent_order:/,''))+'</code><p>'+
+      (rent?'Покажите этот код сотруднику проката.':'Каждый билет содержит отдельный код для прохода.')+
+      ' Если бумага не вышла, обратитесь в кассу.</p></div>',
+      (count>1?'<div class="deliveryNav"><button class="passSecondary" data-checkout="prev" '+(!index?'disabled':'')+'>'+
+        icon('chevron-left')+'Назад</button><button class="primary" data-checkout="next" '+(index===count-1?'disabled':'')+
+        '>Далее'+icon('chevron-right')+'</button></div>':'')+homeButton);
+    activity();
+  }
+
+  function offerPrint(session) {
+    session.phase='end';
+    const rent=session.kind==='rent';
+    notice(session,'Оплата прошла','circle-check',
+      (rent?'Заказ на прокат оформлен.':'Билеты готовы.')+' Можно забрать бумажную копию или открыть заказ на телефоне.',
+      '<button class="primary" data-checkout="print">'+icon('printer')+(rent?'Распечатать талон':'Распечатать билеты')+'</button>'+homeButton);
+    activity();
+  }
+
+  async function printOrder(session) {
+    if (session.printRequested) return;
+    session.printRequested=true;
+    session.phase='printing';
+    clearInterval(session.clock);
+    clearTimeout(session.poll);
+    activity();
+    const rent=session.kind==='rent', single=session.pages===1;
+    const what=rent?'талон проката':single?'билет':'билеты';
+    notice(session,'Печатаем '+what,'printer','Оплата прошла. Дождитесь окончания печати.');
+    const result=await send('print',{request_id:session.id},90000);
+    if (current!==session) return;
+    session.phase='end';
+    const ok=result.print_state==='queued' && result.sent===session.pages;
+    const hint=ok ? (rent?'Покажите QR-код на талоне сотруднику проката.':
+      single?'Для прохода поднесите код билета к сканеру турникета.':'Заберите все билеты. Всего — '+session.pages+'. Для прохода используйте код каждого билета.')+
+      ' Если бумага не вышла, обратитесь в кассу.' :
+      'Заказ оплачен. Не платите повторно. Если принтер не выдал '+(rent?'талон':single?'билет':'все билеты')+
+      ', обратитесь в кассу с номером заказа.'+(session.mode==='qr'?' Заказ доступен на телефоне.':'');
+    const fallback=session.codes?'<button class="'+(ok?'passSecondary':'primary')+'" data-checkout="codes">'+
+      icon('qr-code')+(rent?'Показать код выдачи':'Показать билеты')+'</button>':'';
+    notice(session,ok?'Заберите '+what:'Проверьте печать',ok?'printer':'circle-alert',hint,
+      fallback+(ok?'<button class="primary" data-action="home">Готово</button>':homeButton));
+    activity();
+  }
+
+  function deliver(session, rows, print) {
+    const pattern=session.kind==='rent'?/^rent_order:RNT-[A-Z0-9]{20}$/:/^[A-Z0-9]{16}$/;
+    if (!Array.isArray(rows) || rows.length!==session.count ||
+        rows.some(r=>typeof r?.title!=='string' || typeof r.code!=='string' || !pattern.test(r.code)) ||
+        new Set(rows.map(r=>r.code)).size!==rows.length) return finish(session,'review');
+    session.codes=rows;
+    if (print) return printOrder(session);
+    try { showDelivery(session,0); } catch { finish(session,'review'); }
   }
 
   function wait(session) {
@@ -111,6 +180,7 @@ const kioskPayment = (() => {
       return wait(session);
     }
     session.errors=0;
+    if (['pinpad_unavailable','printer_unavailable'].includes(state) && previous==='starting') return finish(session,state);
     if (state==='changed' && previous==='starting' && result.reason==='card_expired') return finish(session,'card_expired');
     if (state==='changed' && previous==='starting' && session.kind==='wallet') {
       return finish(session,result.reason==='card_expired'?'card_expired':'wallet_rejected');
@@ -127,11 +197,18 @@ const kioskPayment = (() => {
       if (previous!=='ready') {
         try { showCode(session,result); } catch { return cancel(session); }
       }
+    } else if (state==='fulfilled' && session.count) {
+      return deliver(session,result.delivery,result.print_available===true);
+    } else if (state==='fulfilled' && session.pages && session.mode==='qr' && result.print_available===true) {
+      clearInterval(session.clock);
+      return offerPrint(session);
     } else if (['pending','processing'].includes(state)) {
       clearInterval(session.clock);
       if (previous!==state) {
-        if (state==='pending') notice(session,'Ожидаем оплату','smartphone',
-          'Завершите оплату на телефоне. Возврат на главную не отменяет заказ.',homeButton);
+        if (session.count) notice(session,'Оплата получена','clock','Дождитесь оформления заказа. Не платите повторно.');
+        else if (state==='pending') notice(session,'Ожидаем оплату','smartphone',
+          session.paperOffer?'Завершите оплату на телефоне. Для печати дождитесь подтверждения на этом экране.':
+            'Завершите оплату на телефоне. Возврат на главную не отменяет заказ.',homeButton);
         else notice(session,'Оплата получена','clock','Завершаем оформление заказа. Не платите повторно.',homeButton);
       }
     } else return finish(session,state);
@@ -143,7 +220,8 @@ const kioskPayment = (() => {
     const mode=data?.payment_mode, provider=data?.payment_provider??null;
     if (!scan_id || !['qr','acquiring'].includes(mode)) return {state:'unchanged'};
     const basket={...item,request_id:crypto.randomUUID(),mode,provider};
-    const result=await send('preview',{...basket,scan_id});
+    const result=await send('preview',{...basket,scan_id},data.pinpad_enabled?35000:16000);
+    if (result.state==='unchanged') return {state:'unchanged',basket};
     if (['renewal','rule_change'].includes(result.state) && /^\d{4}-\d{2}-\d{2}$/.test(result.until) && result.offer) {
       return {...result, basket:{...basket,offer:result.offer}};
     }
@@ -155,26 +233,39 @@ const kioskPayment = (() => {
     const data=snapshot.catalog?.data;
     const mode=data?.payment_mode, provider=data?.payment_provider??null;
     if (snapshot.catalog?.stale || !(mode==='qr' && Object.hasOwn(providers,provider) ||
-      mode==='acquiring' && provider===null && !['rent','tickets'].includes(item.kind))) return false;
-    if (item.offer && (item.mode!==mode || item.provider!==provider)) return false;
+      mode==='acquiring' && provider===null && (data.pinpad_enabled===true || !['rent','tickets'].includes(item.kind)))) return false;
+    if (item.kind==='rent' && (mode==='acquiring'
+      ? !data.rental_card_enabled || !item.name || !item.phone : item.name || item.phone)) return false;
+    if (item.request_id && (item.mode!==data.payment_mode || item.provider!==(data.payment_provider??null))) return false;
+    const tickets=item.kind==='tickets'?item.tickets.reduce((n,t)=>n+t.quantity,0):0;
     const session=current={id:item.request_id||crypto.randomUUID(),kind:item.kind,amount:item.amount,mode,provider,
-      trip:item.kind==='tickets'?dateText(item.visit_date)+' · Билетов — '+item.tickets.reduce((n,t)=>n+t.quantity,0):null,
+      pages:item.kind==='rent'?1:tickets,
+      paperOffer:mode==='qr' && data.guest_printer===true && (item.kind==='rent' || tickets>0 && tickets<=50),
+      count:mode==='acquiring'?(item.kind==='rent'?1:tickets):0,
+      trip:tickets?dateText(item.visit_date)+' · Билетов — '+tickets:null,
       phase:'starting',deadline:Date.now()+300000,version:0,errors:0};
     activity();
-    if (item.offer) notice(session,'Обновляем скипасс','loader','Проверяем данные карты…');
-    else if (mode==='qr') notice(session,'Готовим QR-код','qr-code','Проверяем стоимость заказа…');
-    else notice(session,'Оплата картой','credit-card','Следуйте инструкциям на банковском терминале.');
-    send('start',{...item,request_id:session.id,mode,provider},mode==='qr'?16000:80000)
+    if (mode==='acquiring') notice(session,'Оплата картой','credit-card',
+      'Дождитесь суммы на банковском терминале, проверьте её и приложите банковскую карту.');
+    else if (item.offer) notice(session,'Обновляем скипасс','loader','Проверяем данные карты…');
+    else notice(session,'Готовим QR-код','qr-code','Проверяем стоимость заказа…');
+    send('start',{...item,request_id:session.id,mode,provider},mode==='qr'?16000:160000)
       .then(result=>{ if(current===session) update(session,result); });
     return true;
   }
 
   document.addEventListener('click',e=>{
+    const step=e.target.closest('[data-checkout]')?.dataset.checkout;
+    if (current?.phase==='end' && step==='print') return printOrder(current);
+    if (current?.phase==='end' && current.codes && step==='codes') return showDelivery(current,0);
+    if (current?.phase==='end' && current.codes && ['prev','next'].includes(step)) {
+      showDelivery(current,current.index+(step==='prev'?-1:1));
+    }
     if (e.target.closest('[data-checkout="storage"]') && current?.kind==='wallet' && current.phase==='end') {
       openView('storage',current.amount);
     }
     if (e.target.closest('[data-checkout="cancel"]')) cancel(current);
   });
   document.addEventListener('cancel',e=>{ if (current) e.preventDefault(); },true);
-  return {preview,start,leave,busy:()=>!!current && current.phase!=='end'};
+  return {preview,start,leave,active:()=>!!current,busy:()=>!!current && current.phase!=='end'};
 })();

@@ -14,12 +14,13 @@ from contextlib import ExitStack, closing
 import threading
 import sys
 
-if not {'--live', '--catalog', '--checkout', '--check-bank'}.intersection(sys.argv):
+if not {'--live', '--catalog', '--checkout', '--check-bank', '--check-printer', '--test-print'}.intersection(sys.argv):
     os.environ['TERMINAL_SKIP_ENV'] = '1'
 
 import server
 import vg_public
 import vg_payment
+import vg_print
 from vg_sync import Snapshot
 from vg_reader import Reader
 import payment_service as bank
@@ -148,7 +149,8 @@ class Kiosk(LocalOnly, server.TerminalHandler):
 
     def do_POST(self):
         if getattr(self.server, 'catalog_only', False):
-            if self.path in ('/api/vg/checkout/start', '/api/vg/checkout/preview', '/api/vg/checkout/status') and getattr(self.server, 'checkout', None):
+            if self.path in ('/api/vg/checkout/start', '/api/vg/checkout/preview', '/api/vg/checkout/status',
+                             '/api/vg/checkout/print') and getattr(self.server, 'checkout', None):
                 try:
                     size = int(self.headers.get('Content-Length', 0))
                     if not 0 < size <= 8192 or self.headers.get_content_type() != 'application/json':
@@ -156,7 +158,15 @@ class Kiosk(LocalOnly, server.TerminalHandler):
                     request = json.loads(self.rfile.read(size))
                 except (ValueError, RecursionError):
                     return self.send_error(400)
-                return self.reply(self.server.checkout.request(self.path.rsplit('/', 1)[1], request))
+                action = self.path.rsplit('/', 1)[1]
+                checkout = self.server.checkout
+                if action in ('start', 'preview') and isinstance(request, dict):
+                    view = vg_payment.profile(self.server.snapshot.view(), checkout)
+                    catalog = view.get('catalog', {}).get('data', {})
+                    if (catalog.get('payment_mode') != request.get('mode')
+                            or catalog.get('payment_provider') != request.get('provider')):
+                        return self.reply({'state': 'conflict'})
+                return self.reply(checkout.request(action, request))
             if self.path == '/api/vg/reader':
                 try:
                     size = int(self.headers.get('Content-Length', 0))
@@ -244,22 +254,46 @@ def check_bank():
 def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--check-bank', action='store_true', help='Only test the local INPAS connection')
+    drivers = dict(nargs='?', const='inpas', choices=('inpas', 'sber'))
+    mode.add_argument('--check-bank', **drivers, help='Check a pinpad without charging (default INPAS)')
+    mode.add_argument('--check-printer', action='store_true', help='Check the guest printer without printing or charging')
+    mode.add_argument('--test-print', action='store_true', help='Print one invalid sample without a bank or CRM call')
     mode.add_argument('--catalog', action='store_true', help='VG catalog only, no orders, payments or printing')
     mode.add_argument('--checkout', action='store_true', help='VG checkout using CRM payment settings')
-    parser.add_argument('--pinpad', action='store_true', help='Permit local INPAS purchases in checkout mode')
+    parser.add_argument('--pinpad', **drivers, help='Permit local purchases in checkout mode (default INPAS)')
     mode.add_argument('--live', action='store_true', help='Enable CRM, printing and INPAS')
     parser.add_argument('--browser', action='store_true', help='Launch a dedicated Chrome profile')
     args = parser.parse_args()
     os.chdir(ROOT)
     if args.pinpad and not args.checkout:
         parser.error('--pinpad requires --checkout')
+    queue_name = os.getenv('VG_RECEIPT_PRINTER', '').strip()
+    if args.check_printer or args.test_print:
+        queue = vg_print.WindowsQueue(queue_name or os.getenv('SBER_SLIP_PRINTER', '').strip())
+        try:
+            queue.check(test=args.test_print)
+        except Exception:
+            print('Printer unavailable. Check the Windows queue, paper size, dependencies and service account.')
+            raise SystemExit(2)
+        print('Test page queued' if args.test_print else 'Printer ready. No job submitted.')
+        return
     catalog_ui = args.catalog or args.checkout
     if args.live or catalog_ui:
         if server.BACKEND_API_BASE_URL != CRM or not server.TERMINAL_CODE or not all(
                 os.environ.get(key) for key in ('TERMINAL_NAME', 'TERMINAL_ID')):
             parser.error('Check VG CRM URL and terminal credentials')
-    if args.live or args.check_bank or args.pinpad:
+    pinpad = bank
+    if args.check_bank == 'sber' or args.pinpad == 'sber':
+        from sber_upos import SberPinpad
+        try:
+            pinpad = SberPinpad.configured(diagnostic=bool(args.check_bank))
+        except ValueError as error:
+            parser.error(str(error))
+        if args.check_bank:
+            result = pinpad.check()
+            print(json.dumps(result), flush=True)
+            raise SystemExit(0 if result['stage'] == 'ready' else 2)
+    elif args.live or args.check_bank or args.pinpad:
         if bank.DC_HOST != '127.0.0.1' or bank.DC_PORT != 9015:
             parser.error('Check local DualConnector address')
         tid = os.environ.get('DC_TERMINAL_ID', '')
@@ -280,13 +314,23 @@ def main():
             ('127.0.0.1', int(origin.rsplit(':', 1)[1])), Kiosk))
         web.catalog_only = catalog_ui
         if args.checkout:
-            if args.pinpad:
+            if args.pinpad == 'sber' and not queue_name:
+                queue_name = pinpad.printer
+            printer = None
+            if args.pinpad or queue_name:
                 state = Path(os.environ['LOCALAPPDATA']) / 'VG-Kiosk'
                 state.mkdir(exist_ok=True)
-                web.checkout = vg_payment.Checkout(server, bank, state / 'checkout.sqlite3',
-                                                  os.environ.get('TERMINAL_PINPAD_SECRET'))
+                if queue_name:
+                    printer = vg_print.GuestPrinter(vg_print.WindowsQueue(queue_name), state / 'guest-print.sqlite3')
+            if args.pinpad:
+                web.checkout = vg_payment.Checkout(server, pinpad, state / 'checkout.sqlite3',
+                                                  os.environ.get('TERMINAL_PINPAD_SECRET'), printer)
+                if args.pinpad == 'sber':
+                    recovered = web.checkout.retry_saved()
+                    if recovered:
+                        print('[UPOS] Saved payment report:', recovered['state'], flush=True)
             else:
-                web.checkout = vg_payment.Checkout(server)
+                web.checkout = vg_payment.Checkout(server, printer=printer)
         if catalog_ui:
             web.reader = Reader()
             web.snapshot = Snapshot(server, ROOT / 'cache' / 'catalog')
@@ -310,7 +354,8 @@ def main():
             profile = Path(os.environ['LOCALAPPDATA']) / ('VG-Live' if args.live else 'VG-Catalog' if catalog_ui else 'VG-Test')
             subprocess.Popen([chrome, f'--user-data-dir={profile}', '--no-first-run',
                               '--kiosk', '--kiosk-printing', origin], env={
-                k: v for k, v in os.environ.items() if k not in ('TERMINAL_CODE', 'DC_TERMINAL_ID', 'TERMINAL_PINPAD_SECRET')
+                k: v for k, v in os.environ.items() if not k.startswith('SBER_')
+                and k not in ('TERMINAL_CODE', 'DC_TERMINAL_ID', 'TERMINAL_PINPAD_SECRET')
             })
         try:
             web.serve_forever()

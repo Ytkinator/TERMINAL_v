@@ -12,9 +12,10 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
   const browser=await chromium.launch();
   try {
     const page=await browser.newPage({viewport:{width:1080,height:1920},hasTouch:true});
-    const errors=[], starts=[],cancels=[];
+    const errors=[], starts=[],cancels=[],prints=[];
     let provider='tinkoff', mode='qr', state, order, remaining=179;
     let change=false, renew=false, walletError=null, card='000AB123';
+    let configured=false, deviceOffline=false, previewId, partial=false, printError=false;
     const entry=data=>({data,stale:false,updated:Date.parse(date+'T12:00Z')/1000});
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
     const catalog_config={buttons:[{type:'skipass_topups',title:'Скипасс',
@@ -34,16 +35,41 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         rates:entry(require('../vg-rates.json')),limits:entry({enabled:true,bounds:[500,1500,100],presets:[500,1000,1500]}),
         rent:entry({enabled:true,dates:[date],minutes:[60,90],
           offers:[{id:7,kind:'kit',title:'Лыжи',prices:{0:[2500,3000]}}]}),
-        tickets:entry({online:true,sections}),
-        catalog:entry({catalog_config,ticket_section_enabled:true,payment_mode:mode,payment_provider:provider,
-          skipass_topup_section_enabled:true,day_types_calendar:[{date,type:'working'}]})}});
-      if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:card,...(renew?{scan_id:'test'}:{})}});
+        tickets:entry({online:mode==='qr',sections}),
+        catalog:entry({catalog_config,ticket_section_enabled:true,payment_mode:mode,payment_provider:provider,pinpad_enabled:configured&&mode==='acquiring',
+          rental_card_enabled:true,skipass_topup_section_enabled:true,day_types_calendar:[{date,type:'working'}]})}});
+      if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:card,...(renew||configured?{scan_id:'test'}:{})}});
+      if(file==='/api/vg/checkout/preview' && configured) {
+        previewId=req.postDataJSON().request_id;
+        if(deviceOffline) return route.fulfill({json:{state:'unavailable',reason:'pinpad'}});
+        return route.fulfill({json:{state:'unchanged'}});
+      }
       if(file==='/api/vg/checkout/preview') return route.fulfill({json:{state:change?'rule_change':'renewal',target_rule:'skipass 26\\27',extend:change==='extend',until:'2027-12-15',offer:'test-offer'}});
+      if(file==='/api/vg/checkout/print') {
+        const request=req.postDataJSON();
+        assert.deepEqual(request,{request_id:starts.at(-1).request_id});
+        prints.push(request.request_id);
+        const last=starts.at(-1);
+        const sent=last.kind==='rent'?1:last.tickets.reduce((n,t)=>n+t.quantity,0);
+        return route.fulfill({json:printError?{print_state:'check'}:{print_state:'queued',sent}});
+      }
       if(file==='/api/vg/checkout/start'){
         const data=req.postDataJSON();
         starts.push(data);
+        if(configured && data.mode==='acquiring') {
+          if (['rent','tickets'].includes(data.kind)) {
+            if (deviceOffline) return route.fulfill({json:{state:'pinpad_unavailable'}});
+            const delivery=data.kind==='rent'?[{title:'Прокат № 15',code:'rent_order:RNT-'+'A'.repeat(20)}]:
+              ['A','B'].map(v=>({title:'В одну сторону',code:v.repeat(16)}));
+            if (partial) delivery.pop();
+            order={mode,provider,amount:data.amount,reference:129,delivery,print_available:true};
+            state='fulfilled';
+            return route.fulfill({json:data.kind==='rent'?{...order,state}:{...order,state:'processing',delivery:undefined}});
+          }
+          return route.fulfill({json:{state:'review',mode:'acquiring',provider:null,amount:data.amount,reference:128}});
+        }
         if(data.kind==='wallet' && walletError) return route.fulfill({json:walletError});
-        order={mode,provider,amount:data.amount,reference:127,remaining};
+        order={mode,provider,amount:data.amount,reference:127,remaining,print_available:configured && ['tickets','rent'].includes(data.kind)};
         state=mode==='qr'?'ready':'fulfilled';
         return route.fulfill({json:{...order,state,...(mode==='qr'?{url}:{})}});
       }
@@ -205,6 +231,161 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await tap('[data-checkout=cancel]');
       await page.locator('#home').waitFor();
     }
+    configured=true; renew=false;
+    for (const viewport of [{width:1080,height:1920},{width:1366,height:768}]) {
+      await page.setViewportSize(viewport);
+      mode='qr'; provider='tinkoff';
+      await page.goto(base,{waitUntil:'networkidle'});
+      await tap('[data-action=storage]');
+      await tap('[data-value="1000"]');
+      await tap('[data-action=topup]');
+      const pay=page.locator('[data-pass=pay]');
+      await pay.waitFor();
+      assert.equal(await pay.count(),1);
+      assert.match(await pay.innerText(),/Оплатить по QR/);
+      assert(await fits());
+      await capture(page.locator('dialog'),'qr-'+viewport.width);
+      await pay.tap();
+      await code.waitFor();
+      assert.equal(starts.at(-1).request_id,previewId);
+      assert.equal(starts.at(-1).mode,'qr');
+      assert.equal(starts.at(-1).provider,'tinkoff');
+      assert.equal(starts.at(-1).kind,'wallet');
+      await tap('[data-checkout=cancel]');
+      await tap('[data-action=tickets]');
+      await tap('[data-trip=more]');
+      await tap('[data-trip=pay]');
+      await code.waitFor();
+      const beforePrint=prints.length;
+      state='fulfilled';
+      await page.clock.fastForward(3100);
+      const ask=page.locator('[data-checkout=print]');
+      await ask.waitFor();
+      assert.equal(prints.length,beforePrint);
+      assert(await fits());
+      await capture(page.locator('dialog'),'paper-qr-'+viewport.width);
+      await ask.evaluate(b=>{b.click(); b.click();});
+      await page.getByText('Заберите билет',{exact:true}).waitFor();
+      assert.equal(prints.length,beforePrint+1);
+      await tap('dialog [data-action=home]');
+      mode='acquiring'; provider=null;
+      await page.goto(base,{waitUntil:'networkidle'});
+      await tap('[data-action=pass]');
+      await tap('[data-pass=select]');
+      await pay.waitFor();
+      assert.equal(await pay.count(),1);
+      assert.match(await pay.innerText(),/Оплатить картой/);
+      assert(await fits());
+      assert(await page.locator('.orderActions button').evaluateAll(nodes=>nodes.length===2&&
+        nodes.every(n=>n.scrollWidth<=n.clientWidth+1&&n.scrollHeight<=n.clientHeight+1)));
+      await capture(page.locator('dialog'),'sber-'+viewport.width);
+      const count=starts.length;
+      await pay.evaluate(b=>{b.click(); b.click();});
+      await page.getByText('Нужно проверить оплату').waitFor();
+      assert.equal(starts.length,count+1);
+      assert.equal(starts.at(-1).request_id,previewId);
+      assert.equal(starts.at(-1).mode,'acquiring');
+      assert.equal(starts.at(-1).provider,null);
+      assert.equal(await code.count(),0);
+      assert.match(await page.innerText('dialog'),/Не платите повторно/);
+      await tap('dialog [data-action=home]');
+      await tap('[data-action=tickets]');
+      await tap('[data-trip=more]');
+      await tap('[data-trip=more]');
+      assert.match(await page.innerText('[data-trip=pay]'),/Оплатить картой/);
+      assert(await page.locator('.tripHint').isVisible());
+      assert(await page.locator('[data-trip=pay]').evaluate(b=>b.getBoundingClientRect().bottom<=innerHeight && b.scrollWidth<=b.clientWidth+1));
+      await page.locator('[data-trip=pay]').evaluate(b=>{b.click(); b.click();});
+      await page.getByText('Оплата получена').waitFor();
+      assert.equal(await code.count(),0);
+      await page.clock.fastForward(4000);
+      await page.getByText('Заберите билеты',{exact:true}).waitFor();
+      assert.equal(prints.length,beforePrint+2);
+      assert.equal(await code.count(),0);
+      assert(await fits());
+      await capture(page.locator('dialog'),'paper-tickets-'+viewport.width);
+      await tap('[data-checkout=codes]');
+      await code.waitFor();
+      assert.equal(starts.length,count+2);
+      assert.equal(starts.at(-1).amount,1600);
+      assert(await fits());
+      await capture(page.locator('dialog'),'tickets-'+viewport.width);
+      const first=await code.getAttribute('src');
+      await tap('[data-checkout=next]');
+      assert.notEqual(await code.getAttribute('src'),first);
+      assert.match(await page.innerText('dialog'),/Билет 2 из 2/);
+      await tap('[data-checkout=prev]');
+      assert.equal(await code.getAttribute('src'),first);
+      await tap('dialog [data-action=home]');
+      assert.equal(await code.count(),0);
+      await tap('[data-action=rent]');
+      await tap('[data-rent=more][data-id="0"]');
+      await tap('[data-rent=review]');
+      await tap('[data-rent=pay]');
+      assert(await page.isDisabled('[data-rent=card]'));
+      assert(await fits());
+      await capture(page.locator('dialog'),'name-'+viewport.width);
+      for (const key of ['А','Н','Н','А','phone',...'9000000000']) await tap('[data-key="'+key+'"]');
+      await capture(page.locator('dialog'),'phone-'+viewport.width);
+      assert(await fits());
+      assert(await page.isEnabled('[data-rent=card]'));
+      await page.locator('[data-rent=card]').evaluate(b=>{b.click(); b.click();});
+      await page.getByText('Заберите талон проката',{exact:true}).waitFor();
+      assert.equal(prints.length,beforePrint+3);
+      assert(await fits());
+      await capture(page.locator('dialog'),'paper-rent-'+viewport.width);
+      await tap('[data-checkout=codes]');
+      await code.waitFor();
+      assert.equal(starts.at(-1).name,'АННА');
+      assert.equal(starts.at(-1).phone,'+79000000000');
+      assert.equal(starts.length,count+3);
+      assert.equal(await page.locator('#guestPhone').count(),0);
+      assert(await fits());
+      await capture(page.locator('dialog'),'rental-'+viewport.width);
+      await page.clock.fastForward(91000);
+      await page.locator('#home').waitFor();
+      assert.equal(await code.count(),0);
+    }
+    partial=true;
+    const printed=prints.length;
+    await tap('[data-action=tickets]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=pay]');
+    await page.getByText('Оплата получена').waitFor();
+    await page.clock.fastForward(4000);
+    await page.getByText('Нужно проверить оплату').waitFor();
+    assert.equal(await code.count(),0);
+    assert.equal(prints.length,printed);
+    await tap('dialog [data-action=home]');
+    partial=false;
+    printError=true;
+    await tap('[data-action=tickets]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=pay]');
+    await page.getByText('Оплата получена').waitFor();
+    await page.clock.fastForward(4000);
+    await page.getByText('Проверьте печать').waitFor();
+    assert.equal(prints.length,printed+1);
+    assert.match(await page.innerText('dialog'),/Не платите повторно/);
+    assert.equal(await page.locator('[data-checkout=print]').count(),0);
+    await tap('[data-checkout=codes]');
+    await code.waitFor();
+    await tap('dialog [data-action=home]');
+    deviceOffline=true;
+    await tap('[data-action=tickets]');
+    await tap('[data-trip=more]');
+    await tap('[data-trip=pay]');
+    await page.getByText('Оплата картой недоступна').waitFor();
+    assert.match(await page.innerText('dialog'),/Деньги не списаны/);
+    await tap('dialog [data-action=home]');
+    const before=starts.length;
+    await tap('[data-action=pass]');
+    await tap('[data-pass=select]');
+    await page.getByText('Оплата картой недоступна').waitFor();
+    assert.equal(starts.length,before);
+    assert.equal(await code.count(),0);
     assert.deepEqual(errors,[]);
     console.log('VG checkout passed: QR, TTL, submit once, claim, fulfillment, cancel, expiry, wallet, rent, POS.');
   } finally {await browser.close();}

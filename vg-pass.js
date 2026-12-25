@@ -244,6 +244,11 @@ const skipass = (() => {
     const result=scanId?await kioskPayment.preview(itemData,scanId).catch(()=>({state:'unavailable'})):{state:'unchanged'};
     if (!reviewing || original!==choice || (scanId && !dialog.open)) return;
     if (!['renewal','rule_change','unchanged'].includes(result.state)) {
+      if (result.reason==='pinpad') {
+        modal('Оплата картой недоступна','<div class="orderReview"><p>Банковский терминал недоступен. Обратитесь в кассу.</p>'+
+          '<button class="passSecondary" data-pass="back">'+(storage?'К выбору суммы':'К тарифам')+'</button></div>',false);
+        return;
+      }
       const expired=result.reason==='card_expired';
       modal(expired?'Срок действия скипасса истёк':'Не удалось проверить скипасс',
         '<div class="orderReview"><p>'+(expired?'Для продления этой карты обратитесь в кассу.':'Повторите попытку или обратитесь в кассу.')+
@@ -258,17 +263,20 @@ const skipass = (() => {
       ' бесплатно до оплаты. Отмена оплаты не отменит изменения.':
       'Срок действия карты истёк. Продление сохранится, даже если вы отмените оплату.';
     order=result.basket||itemData;
+    const payLabel=change?'Обновить и оплатить':renew?'Продлить и оплатить':
+      order.mode==='qr'?icon('qr-code')+'Оплатить по QR':
+      order.mode==='acquiring'?icon('credit-card')+'Оплатить картой':icon('credit-card')+'Оплатить';
     const renewal=renew?'<div class="renewalLine"><dt>'+icon('calendar-check')+'Продление до '+esc(result.until.split('-').reverse().join('.'))+
       '</dt><dd>Бесплатно</dd></div>':'';
     modal('Проверьте заказ',
       '<div class="orderReview"><dl>'+
-      '<div><dt>'+icon('credit-card')+'Номер карты</dt><dd class="orderCard">'+esc(number)+'</dd></div>'+
+      '<div><dt>'+icon('credit-card')+'Номер скипасса</dt><dd class="orderCard">'+esc(number)+'</dd></div>'+
       '<div><dt>'+icon(storage?'lock-keyhole':'ticket')+(storage?'Услуга':'Тариф')+'</dt>'+
       '<dd>'+esc(service)+(detail?'<small>'+esc(detail)+'</small>':'')+'</dd></div>'+
       ruleLine+renewal+'<div class="orderTotal"><dt>К оплате</dt><dd>'+rub(item.price)+'</dd></div></dl>'+
       (renew||change?'<p class="renewalNote">'+notice+'</p>':'')+
       '<div class="orderActions"><button class="passSecondary" data-pass="back">'+icon('chevron-left')+'Назад</button>'+
-      '<button class="primary action" data-pass="pay">'+(change?'Обновить и оплатить':renew?'Продлить и оплатить':icon('credit-card')+'Оплатить')+'</button></div></div>', false);
+      '<button class="primary action" data-pass="pay">'+payLabel+'</button></div></div>', false);
   }
 
   function back() {

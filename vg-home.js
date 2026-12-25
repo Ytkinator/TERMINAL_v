@@ -24,7 +24,7 @@ let selected = 0, limits;
 
 function tick() {
   const now = new Date();
-  if (viewedDate && viewedDate !== today() && (['pass','rent'].includes(screenName) || (screenName==='tickets' && !kioskPayment.busy()))) openView('home');
+  if (viewedDate && viewedDate !== today() && ['pass','rent','tickets'].includes(screenName) && !kioskPayment.active()) openView('home');
   $('#date').textContent = day.format(now);
   $('#clock time').textContent = time.format(now);
 }
@@ -57,7 +57,7 @@ async function syncLocal() {
   const ticketsOff = snapshot.catalog?.data.ticket_section_enabled === false ||
     snapshot.tickets?.data.sections.length === 0;
   $('.cards [data-action="tickets"]').hidden = ticketsOff;
-  if (screenName === 'tickets' && !kioskPayment.busy()) {
+  if (screenName === 'tickets' && !kioskPayment.active()) {
     if (ticketsOff) openView('home');
     else refreshTickets();
   }
@@ -262,18 +262,19 @@ function refreshTickets() {
   }
   const allowed = new Map(device.data.catalog_config.buttons.filter(b=>b.type==='tickets')
     .flatMap(b=>b.sections.flatMap(cableItems)).map(item=>[Number(item.id),item.price]));
-  const online = entry.data.online && ![device,entry].some(e=>e.stale || Date.now()-e.updated*1000>900000)
-    && device.data.payment_mode==='qr' && ['tinkoff','yookassa'].includes(device.data.payment_provider);
-  const version = JSON.stringify([sections,[...allowed],online]);
+  const card = device.data.payment_mode==='acquiring' && device.data.pinpad_enabled===true;
+  const qr = entry.data.online && device.data.payment_mode==='qr' && ['tinkoff','yookassa'].includes(device.data.payment_provider);
+  const online = (card || qr) && ![device,entry].some(e=>e.stale || Date.now()-e.updated*1000>900000);
+  const version = JSON.stringify([sections,[...allowed],online,card]);
   if (trip?.version===version) return;
   const previous = trip?.sections[trip.tab].title;
-  const changed = trip?.counts.size && JSON.stringify([sections,[...allowed]])!==trip.terms;
+  const changed = trip?.counts.size && (card!==trip.card || JSON.stringify([sections,[...allowed]])!==trip.terms);
   const counts = changed ? new Map() : trip?.counts || new Map();
   if (changed && dialog.open) dialog.close();
   const sale = sections.flatMap(cableItems).filter(i=>!i.informational && i.price && allowed.get(i.tariff_id)===i.price);
   const last = sale.length && sale.every(i=>i.validity_days)
     ? cableDay(Math.max(...sale.map(i=>i.validity_days))-1) : '2037-12-31';
-  trip = {version,sections,allowed,online,counts,last,terms:JSON.stringify([sections,[...allowed]]),
+  trip = {version,sections,allowed,online,card,counts,last,terms:JSON.stringify([sections,[...allowed]]),
     day:trip && trip.day<=last ? trip.day : today(), tab:Math.max(0,sections.findIndex(s=>s.title===previous)),changed};
   inside.innerHTML = '<div id="cableTickets"><div class="cableHeading"><span>'+icon('ticket')+'Билеты</span>'+
     '<h1>Канатная дорога</h1></div><div class="cableDate"><h2>Дата поездки</h2>'+
@@ -334,15 +335,18 @@ function renderTrip() {
     tickets.push({tariff_id,quantity,unit_price:price,requires_visit_date,validity_days});
     lines.push('<div><span>'+esc(s.title+' · '+cableName(item,s.title))+'</span><b>'+quantity+' × '+rub(price)+'</b></div>');
   }
-  const warning = !online ? 'Оплата по QR-коду временно недоступна' :
-    trip.changed ? 'Тарифы обновились. Выберите билеты заново.' :
+  const warning = !online ? 'Оплата временно недоступна' :
+    trip.changed ? 'Условия изменились. Выберите билеты заново.' :
+    trip.card && count>50 ? 'За один раз можно оплатить до 50 билетов' :
     late ? 'Срок действия билетов закончится до поездки. Измените дату.' :
     amount>10000000 || tickets.length>50 ? 'Уменьшите количество билетов' : '';
   trip.order = !warning && count ? {kind:'tickets',visit_date:day,amount,tickets} : null;
   $('.cableBuy').innerHTML = '<div class="tripLines">'+lines.join('')+'</div>'+
     (warning?'<p class="tripWarning">'+warning+'</p>':'')+
+    (trip.card && trip.order?'<p class="tripHint">После оплаты заберите билеты у принтера. У каждого билета свой код для прохода.</p>':'')+
     '<div class="tripTotal"><div><p>Билетов — '+count+'</p><strong>'+rub(amount)+'</strong></div>'+
-    '<button data-trip="pay" '+(trip.order?'':'disabled')+'>'+icon('qr-code')+'Оплатить</button></div>';
+    '<button data-trip="pay" '+(trip.order?'':'disabled')+'>'+
+    (trip.card?icon('credit-card')+'Оплатить картой':icon('qr-code')+'Оплатить')+'</button></div>';
   lucide.createIcons();
 }
 

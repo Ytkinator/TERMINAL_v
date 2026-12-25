@@ -103,6 +103,9 @@ def load_catalog(server):
         buttons.append({'type': b['type'], 'title': b['title'], 'description': b.get('description'),
                         'sections': sections})
     return {'payment_mode': data.get('payment_mode', 'disabled'), 'payment_provider': data.get('payment_provider'),
+            'pinpad_enabled': data.get('pinpad_enabled') is True,
+            'rental_card_enabled': all(data.get(k) is True for k in (
+                'rental_section_enabled', 'rental_create_enabled', 'rental_payment_enabled')),
             'catalog_config': {'buttons': buttons}, 'day_types_calendar': calendar,
             'skipass_topup_section_enabled': data['skipass_topup_section_enabled'] is True,
             'ticket_section_enabled': data['ticket_section_enabled'] is True}

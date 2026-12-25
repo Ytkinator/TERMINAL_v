@@ -22,7 +22,7 @@ FIELDS = {'skipass': {'card_number', 'tariff_id'}, 'wallet': {'card_number'},
 
 def valid_tickets(data):
     rows = data['tickets']
-    if (data['mode'] != 'qr' or date.fromisoformat(data['visit_date']).isoformat() != data['visit_date']
+    if (date.fromisoformat(data['visit_date']).isoformat() != data['visit_date']
             or not isinstance(rows, list) or not 1 <= len(rows) <= 50):
         return False
     seen = set()
@@ -35,7 +35,8 @@ def valid_tickets(data):
             return False
         seen.add(row['tariff_id'])
         total += row['unit_price'] * row['quantity']
-    return total == data['amount'] <= 10000000
+    return (total == data['amount'] <= 10000000
+            and (data['mode'] == 'qr' or sum(row['quantity'] for row in rows) <= 50))
 
 
 def profile(view, checkout):
@@ -44,17 +45,24 @@ def profile(view, checkout):
         return view
     catalog = view['catalog']
     data = dict(catalog['data'])
+    sber = bool(checkout and getattr(checkout.bank, 'requires_scan', False))
+    selected = data.get('pinpad_enabled') is True
+    data['pinpad_enabled'] = sber and selected and not catalog['stale'] and data.get('payment_mode') == 'acquiring'
+    if checkout and checkout.printer and (data['pinpad_enabled'] or data.get('payment_provider') == 'tinkoff'):
+        data['guest_printer'] = True
     if (not checkout or catalog['stale'] or
+            (data.get('payment_mode') == 'acquiring' and sber != selected) or
             not checkout.permitted(data.get('payment_mode'), data.get('payment_provider'))):
         data.update(payment_mode='disabled', payment_provider=None)
     return {**view, 'catalog': {**catalog, 'data': data}}
 
 
 class Checkout:
-    def __init__(self, server, bank=None, journal=None, signing_key=None):
+    def __init__(self, server, bank=None, journal=None, signing_key=None, printer=None):
         self.api = vg_sync.terminal_api(server) + 'checkout/'
         self.credentials = {'X-Terminal-Key': server.TERMINAL_CODE}
         self.bank = bank
+        self.printer = printer
         self.journal = journal
         self.signing_key = signing_key
         self.lock = threading.Lock()
@@ -63,9 +71,18 @@ class Checkout:
         if bank:
             if not signing_key or len(signing_key) < 32:
                 raise ValueError('Missing pinpad signing key')
+            self.debit = getattr(bank, 'debit', self.debit_inpas)
             with closing(sqlite3.connect(journal)) as db, db:
+                db.execute('BEGIN IMMEDIATE')
                 db.execute('CREATE TABLE IF NOT EXISTS operations (request TEXT PRIMARY KEY, '
                            'outcome TEXT, reference TEXT, reported INTEGER DEFAULT 0)')
+                # Keep the existing INPAS journal (including unresolved attempts).
+                columns = {row[1] for row in db.execute('PRAGMA table_info(operations)')}
+                for field in ('amount', 'checkout_id'):
+                    if field not in columns:
+                        db.execute(f'ALTER TABLE operations ADD COLUMN {field} INTEGER')
+                if 'processor' not in columns:
+                    db.execute('ALTER TABLE operations ADD COLUMN processor TEXT')
 
     def remember(self, card):
         with self.scan_lock:
@@ -80,12 +97,39 @@ class Checkout:
             if not scan or scan[:2] != (token, data['card_number']) or scan[2] <= time.monotonic():
                 raise ValueError()
         result = self.remote('preview', data)
-        if result['state'] in ('renewal', 'rule_change'):
+        if self.requires_scan(data) and not self.pinpad_ready():
+            return {'state': 'unavailable', 'reason': 'pinpad'}
+        if result['state'] in ('renewal', 'rule_change') or self.requires_scan(data):
             with self.scan_lock:
                 if self.scan != scan:
                     raise ValueError()
-                self.proposal = (data.copy(), result['offer'])
+                self.proposal = (data.copy(), result.get('offer'))
         return result
+
+    def pinpad_ready(self):
+        if not self.lock.acquire(False):
+            return False
+        try:
+            with closing(sqlite3.connect(self.journal)) as db:
+                return not self.blocked(db) and self.bank.check()['stage'] == 'ready'
+        finally:
+            self.lock.release()
+
+    @staticmethod
+    def blocked(db):
+        return db.execute("SELECT 1 FROM operations WHERE reported=0 OR outcome='uncertain' LIMIT 1").fetchone()
+
+    def requires_scan(self, data):
+        return (data.get('mode') == 'acquiring' and data['kind'] in ('skipass', 'wallet')
+                and getattr(self.bank, 'requires_scan', False))
+
+    def consume_scan(self, data, offer):
+        with self.scan_lock:
+            if not self.scan or self.scan[2] <= time.monotonic() or self.proposal != (data, offer):
+                raise ValueError()
+            self.scan = self.proposal = None
+        if offer is not None:
+            data['offer'] = offer
 
     def permitted(self, mode, provider):
         return ((mode == 'qr' and provider in ('tinkoff', 'yookassa')) or
@@ -119,13 +163,49 @@ class Checkout:
                 raise ValueError('Invalid checkout link')
         else:
             result.pop('url', None)
-        return {key: result[key] for key in ('state', 'amount', 'provider', 'mode', 'remaining', 'reference', 'url')
-                if key in result}
+        clean = {key: result[key] for key in ('state', 'amount', 'provider', 'mode', 'remaining', 'reference', 'url', 'pinpad_verified')
+                 if key in result}
+        if (action == 'status' and data.get('print_delivery') is True and result['state'] == 'fulfilled'
+                and result.get('mode') == 'qr' and result.get('provider') == 'tinkoff'):
+            # Only the internal print lookup may receive the phone order's QR credentials.
+            clean['delivery'] = result.get('delivery')
+        if (result['state'] == 'fulfilled' and result.get('mode') == 'acquiring'
+                and result.get('provider') is None and 'delivery' in result):
+            # Only the local machine with the matching approved debit may present credentials.
+            rows = result['delivery']
+            if (getattr(self.bank, 'processor', None) != 'sber' or type(result.get('reference')) is not int
+                    or not isinstance(rows, list) or not 1 <= len(rows) <= 50):
+                return {'state': 'review'}
+            with closing(sqlite3.connect(self.journal)) as db:
+                if not db.execute("SELECT 1 FROM operations WHERE request=? AND processor='sber' AND outcome='approved' "
+                                  "AND amount=? AND checkout_id=?",
+                                  (data['request_id'], result['amount'], result['reference'])).fetchone():
+                    return {'state': 'review'}
+            clean['delivery'] = []
+            for row in rows:
+                if (not isinstance(row, dict) or not isinstance(row.get('title'), str)
+                        or not isinstance(row.get('code'), str)
+                        or not re.fullmatch(r'[A-Z0-9]{16}|rent_order:RNT-[A-Z0-9]{20}', row['code'])):
+                    return {'state': 'review'}
+                clean['delivery'].append({'title': row['title'][:160], 'code': row['code']})
+        return clean
 
     def request(self, action, data):
+        result = self._request(action, data)
+        if self.printer and action in ('status', 'start') and isinstance(data, dict):
+            self.printer.observe(data.get('request_id'), result)
+        return result
+
+    def _request(self, action, data):
         try:
             if not isinstance(data, dict) or str(uuid.UUID(str(data['request_id']))) != data['request_id']:
                 raise ValueError()
+            if action == 'print':
+                if not self.printer or set(data) != {'request_id'}:
+                    return {'print_state': 'unavailable'}
+                request = data['request_id']
+                return self.printer.print_order(request, lambda mode: self.remote('status',
+                    {'request_id': request, **({'print_delivery': True} if mode == 'qr' else {})}))
             if action == 'status' and set(data) <= {'request_id', 'cancel'}:
                 if self.bank:
                     result = self.reconcile(data['request_id'])
@@ -135,29 +215,36 @@ class Checkout:
             data = data.copy()
             scan = data.pop('scan_id', None) if action == 'preview' else None
             offer = data.pop('offer', None) if action == 'start' else None
+            fields = FIELDS[data['kind']]
+            if data['kind'] in ('tickets', 'rent'):
+                if action != 'start' or offer is not None:
+                    raise ValueError()
+                if data['mode'] == 'acquiring':
+                    if getattr(self.bank, 'processor', None) != 'sber':
+                        raise ValueError()
+                    if data['kind'] == 'rent':
+                        fields = fields | {'name', 'phone'}
+                        name = data['name']
+                        if (not re.fullmatch(r'\+7[0-9]{10}', data['phone']) or not 1 <= len(name) <= 100
+                                or not name[0].isalpha() or not all(c.isalpha() or c in " ’'-" for c in name)):
+                            raise ValueError()
             if (action not in ('start', 'preview') or not self.permitted(data['mode'], data.get('provider')) or
-                    type(data['amount']) is not int or data['amount'] <= 0 or
-                    set(data) - {'request_id', 'kind', 'mode', 'provider', 'amount'} != FIELDS[data['kind']]):
+                    type(data['amount']) is not int or not 1 <= data['amount'] <= 10_000_000 or
+                    set(data) - {'request_id', 'kind', 'mode', 'provider', 'amount'} != fields):
                 raise ValueError()
-            if data['kind'] == 'tickets' and (action != 'start' or offer is not None or not valid_tickets(data)):
+            if data['kind'] == 'tickets' and not valid_tickets(data):
                 raise ValueError()
             if action == 'preview':
                 return self.preview(data, scan)
-            if offer is not None:
-                with self.scan_lock:
-                    if not self.scan or self.scan[2] <= time.monotonic() or self.proposal != (data, offer):
-                        raise ValueError()
-                    self.scan = self.proposal = None
-                data['offer'] = offer
             if data['mode'] == 'acquiring':
-                if data['kind'] == 'rent':
-                    return {'state': 'unavailable'}
                 if not self.lock.acquire(False):
                     return {'state': 'review'}
                 try:
-                    return self.purchase(data)
+                    return self.purchase(data, offer)
                 finally:
                     self.lock.release()
+            if offer is not None:
+                self.consume_scan(data, offer)
             return self.start(data)
         except urllib.error.HTTPError as error:
             if error.code == 422 and action in ('start', 'preview') and data.get('kind') in ('wallet', 'skipass'):
@@ -177,27 +264,43 @@ class Checkout:
         result = self.remote('start', data)
         if any(result.get(key) != data.get(key) for key in ('mode', 'provider', 'amount')):
             raise ValueError('Quote changed')
+        if self.printer:
+            self.printer.remember(data, result)
         return result
 
-    def purchase(self, data):
+    def purchase(self, data, offer):
         request = data['request_id']
         with closing(sqlite3.connect(self.journal)) as db, db:
             db.execute('BEGIN IMMEDIATE')
-            if db.execute("SELECT 1 FROM operations WHERE reported=0 OR outcome='uncertain'").fetchone():
+            if self.blocked(db):
                 return {'state': 'review'}
             if db.execute('SELECT 1 FROM operations WHERE request=?', (request,)).fetchone():
                 return self.remote('status', {'request_id': request})
+            if data['kind'] in ('tickets', 'rent'):
+                if self.printer and not self.printer.ready():
+                    return {'state': 'printer_unavailable'}
+                if self.bank.check()['stage'] != 'ready':
+                    return {'state': 'pinpad_unavailable'}
+            if offer is not None or self.requires_scan(data):
+                self.consume_scan(data, offer)
             quote = self.start(data)
-            if quote['state'] != 'ready' or quote['remaining'] <= 0:
+            if quote['state'] != 'ready':
                 return quote
+            if getattr(self.bank, 'processor', None) == 'sber' and quote.get('pinpad_verified') is not True:
+                # Never charge against a legacy CRM that has no verified delivery plan.
+                return {'state': 'review'}
+            if (type(quote.get('remaining')) is not int or quote['remaining'] <= 0
+                    or type(quote.get('reference')) is not int or quote['reference'] <= 0):
+                return {'state': 'review'}
             # A crash at any point past this commit requires reconciliation, never another debit.
-            db.execute("INSERT INTO operations (request,outcome) VALUES (?, 'uncertain')", (request,))
+            db.execute("INSERT INTO operations (request,outcome,amount,checkout_id,processor) VALUES (?, 'uncertain',?,?,?)",
+                       (request, data['amount'], quote['reference'], getattr(self.bank, 'processor', None)))
         outcome, reference = self.debit(data['amount'] * 100)
         with closing(sqlite3.connect(self.journal)) as db, db:
             db.execute('UPDATE operations SET outcome=?,reference=? WHERE request=?', (outcome, reference, request))
-        return self.report(request, outcome, reference)
+        return self.report(request, outcome, reference, data['amount'], quote['reference'])
 
-    def debit(self, minor):
+    def debit_inpas(self, minor):
         bank = self.bank
         try:
             xml = bank.build_xml(bank.OP_PURCHASE, amount=minor, timeout_sec=bank.DC_TIMEOUT)
@@ -214,13 +317,18 @@ class Checkout:
             pass
         return 'uncertain', None
 
-    def report(self, request, outcome, reference):
+    def report(self, request, outcome, reference, amount, checkout_id):
         try:
             result = self.remote('acquiring', {'request_id': request, 'outcome': outcome, 'reference': reference})
         except urllib.error.HTTPError:
             # Even 409/422 here is after a possible debit. Never suggest a new purchase.
             return {'state': 'unavailable'}
-        if result.get('mode') != 'acquiring' or result['state'] not in {
+        if (result.get('mode') != 'acquiring' or result.get('provider') is not None
+                or (amount is not None and result['amount'] != amount)
+                or (checkout_id is not None and (type(result.get('reference')) is not int
+                                                 or result['reference'] != checkout_id))):
+            return {'state': 'review'}
+        if result['state'] not in {
                 'approved': {'processing', 'fulfilled', 'review'},
                 'declined': {'cancelled'}, 'uncertain': {'review'}}[outcome]:
             return {'state': 'review'}
@@ -231,7 +339,26 @@ class Checkout:
     def reconcile(self, request):
         # A retry may only forward an existing bank result.
         with self.lock, closing(sqlite3.connect(self.journal)) as db:
-            row = db.execute('SELECT outcome,reference FROM operations WHERE request=? AND reported=0',
+            row = db.execute('SELECT outcome,reference,amount,checkout_id FROM operations WHERE request=? AND reported=0',
                              (request,)).fetchone()
             if row:
                 return self.report(request, *row)
+
+    def retry_saved(self):
+        """Recover after losing the browser session. Never call a payment driver here."""
+        try:
+            with self.lock, closing(sqlite3.connect(self.journal)) as db:
+                row = db.execute("SELECT request,outcome,reference,amount,checkout_id FROM operations "
+                                 "WHERE processor='sber' AND reported=0 AND outcome IN ('approved','declined') "
+                                 "LIMIT 1").fetchone()
+                if not row:
+                    return
+                request, outcome, reference, amount, checkout_id = row
+                status = self.remote('status', {'request_id': request})
+                if (status['mode'] != 'acquiring' or status.get('provider') is not None
+                        or status['amount'] != amount or type(status.get('reference')) is not int
+                        or status['reference'] != checkout_id):
+                    return {'state': 'review'}
+                return self.report(request, outcome, reference, amount, checkout_id)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error):
+            return {'state': 'unavailable'}
