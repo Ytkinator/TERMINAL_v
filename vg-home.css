@@ -219,6 +219,7 @@ dialog .row{margin-bottom:1rem}
 .scanState>svg,.passNotice>svg{width:4.7rem;height:4.7rem;padding:1rem;background:#fff0e6;color:#e95005;border-radius:50%;stroke-width:1.7}
 .scanState h2{font-size:1.6rem}
 .scanState p,.passNotice p{max-width:28rem}
+.scanState .cardHint{max-width:34rem;font-weight:700;text-wrap:balance}
 dialog:has(.orderReview){width:min(88vw,32rem);padding:1.55rem 1.6rem;box-shadow:0 1.2rem 3.2rem #001b493d}
 dialog:has(.orderReview) .row{margin-bottom:1.24rem}
 dialog:has(.orderReview) h2{font-size:1.55rem;letter-spacing:-.03em}

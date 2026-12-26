@@ -76,6 +76,8 @@ const base='http://localhost:19998';
     await tap('[data-pass=category][data-item="0"]');
     await step('select');
     await page.getByText('Приложите скипасс').waitFor();
+    const cardHint = page.getByText('Если у вас нет карты курорта - приобрести её можно на кассе',{exact:true});
+    assert(await cardHint.isVisible());
     await checkActions(['Изменить тариф']);
     assert.equal(await page.locator('[data-pass=pay]').count(),0);
     assert.equal(await page.locator('.passSteps').count(),0);
@@ -88,6 +90,7 @@ const base='http://localhost:19998';
     state='unavailable';
     await step('select');
     await page.getByText('Считыватель недоступен').waitFor();
+    assert(await cardHint.isHidden());
     for(const code of ['invalid','bad-read']){
       state=code;
       await step('retry');

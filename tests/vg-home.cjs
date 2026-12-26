@@ -116,6 +116,7 @@ const base = 'http://localhost:19998';
       if(name==='storage'){
         await action('topup');
         await page.getByText('Приложите скипасс').waitFor();
+        assert(await page.getByText('Если у вас нет карты курорта').isHidden());
         assert.equal(await page.locator('.passSteps').count(),0);
         const change=page.getByRole('button',{name:'Изменить сумму'});
         assert((await change.boundingBox()).y>1650);

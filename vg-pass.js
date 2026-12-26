@@ -181,9 +181,11 @@ const skipass = (() => {
       unavailable:['unplug','Считыватель недоступен','Повторите попытку или обратитесь в кассу курорта.']
     };
     const [image,heading,detail] = statuses[state] || statuses.unavailable;
+    const cardHint = state==='waiting' && !choice.storage
+      ? '<p class="cardHint">Если у вас нет карты курорта - приобрести её можно на кассе</p>' : '';
     const retry = state==='opening' || state==='waiting' ? '' :
       '<button class="primary" data-pass="retry">'+icon('refresh-cw')+'Попробовать ещё раз</button>';
-    $('#scanBox').innerHTML = '<div class="scanState">'+icon(image)+'<h2>'+heading+'</h2><p>'+detail+'</p></div>'+retry;
+    $('#scanBox').innerHTML = '<div class="scanState">'+icon(image)+'<h2>'+heading+'</h2><p>'+detail+'</p>'+cardHint+'</div>'+retry;
     lucide.createIcons();
   }
 
