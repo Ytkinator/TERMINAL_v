@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import date
 import hashlib
 import hmac
+from http.client import HTTPException
 import json
 import re
 import sqlite3
@@ -71,6 +72,8 @@ class Checkout:
         self.journal = journal
         self.signing_key = signing_key
         self.lock = threading.Lock()
+        self.recovery_needed = threading.Event()
+        self.recovery_needed.set()  # Check the persistent journal on startup.
         self.scan_lock = threading.Lock()
         self.scan = self.proposal = None
         if bank:
@@ -274,7 +277,7 @@ class Checkout:
                         and refusal.get('reason') == 'card_expired'):
                     return {'state': 'changed', 'reason': 'card_expired'}
             return {'state': {409: 'conflict', 422: 'changed', 410: 'expired'}.get(error.code, 'unavailable')}
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error) as error:
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException, sqlite3.Error) as error:
             failure(action, 'invalid_scan' if isinstance(error, InvalidScan) else 'checkout_error', data, error)
             return {'state': 'unavailable'}
 
@@ -316,6 +319,8 @@ class Checkout:
         outcome, reference = self.debit(data['amount'] * 100)
         with closing(sqlite3.connect(self.journal)) as db, db:
             db.execute('UPDATE operations SET outcome=?,reference=? WHERE request=?', (outcome, reference, request))
+        if getattr(self.bank, 'processor', None) == 'sber' and outcome in ('approved', 'declined'):
+            self.recovery_needed.set()
         if outcome in ('declined', 'uncertain'):
             failure('acquiring', outcome, data)
         return self.report(request, outcome, reference, data['amount'], quote['reference'])
@@ -355,6 +360,10 @@ class Checkout:
             return {'state': 'review'}
         with closing(sqlite3.connect(self.journal)) as db, db:
             db.execute('UPDATE operations SET reported=1 WHERE request=?', (request,))
+            more = db.execute("SELECT 1 FROM operations WHERE processor='sber' AND reported=0 "
+                              "AND outcome IN ('approved','declined') LIMIT 1").fetchone()
+        if not more:
+            self.recovery_needed.clear()
         return result
 
     def reconcile(self, request):
@@ -365,6 +374,15 @@ class Checkout:
             if row:
                 return self.report(request, *row)
 
+    def recover_reports(self, stop):
+        """Resume forwarding a known result even if the guest already left the screen."""
+        delay = 15
+        while not stop.wait(delay):
+            if not self.recovery_needed.is_set():
+                continue
+            result = self.retry_saved()
+            delay = min(delay * 2, 120) if result and result['state'] in ('unavailable', 'review') else 15
+
     def retry_saved(self):
         """Recover after losing the browser session. Never call a payment driver here."""
         request = None
@@ -374,14 +392,19 @@ class Checkout:
                                  "WHERE processor='sber' AND reported=0 AND outcome IN ('approved','declined') "
                                  "LIMIT 1").fetchone()
                 if not row:
+                    self.recovery_needed.clear()
                     return
                 request, outcome, reference, amount, checkout_id = row
+                if (type(amount) is not int or amount <= 0 or type(checkout_id) is not int or checkout_id <= 0
+                        or (outcome == 'approved' and not re.fullmatch(r'(?!0{12})[0-9]{12}', reference or ''))
+                        or (outcome == 'declined' and reference is not None)):
+                    return {'state': 'review'}
                 status = self.remote('status', {'request_id': request})
                 if (status['mode'] != 'acquiring' or status.get('provider') is not None
                         or status['amount'] != amount or type(status.get('reference')) is not int
                         or status['reference'] != checkout_id):
                     return {'state': 'review'}
                 return self.report(request, outcome, reference, amount, checkout_id)
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error) as error:
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException, sqlite3.Error) as error:
             failure('recovery', 'recovery_error', {'request_id': request}, error)
             return {'state': 'unavailable'}

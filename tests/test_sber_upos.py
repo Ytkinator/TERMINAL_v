@@ -1,6 +1,7 @@
 import ctypes as ct
 from contextlib import closing, redirect_stdout
 import io
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -260,6 +261,64 @@ class CheckoutTests(unittest.TestCase):
         self.assertEqual(service.request('preview', request), {'state': 'unavailable', 'reason': 'pinpad'})
         self.assertEqual(service.request('start', self.data)['state'], 'unavailable')
         self.bank.invoke.assert_not_called()
+
+    def test_background_recovers_known_decisions_without_guest_or_another_debit(self):
+        for outcome, expected in [('approved', 'fulfilled'), ('declined', 'cancelled')]:
+            with self.subTest(outcome=outcome):
+                self.data['request_id'] = str(uuid4())
+                self.quote.update(state='ready')
+                self.bank.invoke.reset_mock()
+                self.bank.invoke.side_effect = lambda action, minor: dict(
+                    stage='completed', minor=minor, outcome=outcome,
+                    reference=REFERENCE if outcome == 'approved' else None)
+                service = self.bridge()
+                self.assertIsNone(service.retry_saved())
+                self.preview(service)
+                self.failure = True
+                self.assertEqual(service.request('start', self.data)['state'], 'unavailable')
+                original = self.reports[-1].copy()
+                stop = Mock()
+                delays = []
+                def tick(seconds):
+                    delays.append(seconds)
+                    self.failure = len(delays) == 1
+                    return len(delays) > 3
+                stop.wait.side_effect = tick
+                service.recover_reports(stop)
+                self.assertEqual(delays, [15, 30, 15, 15])
+                self.assertEqual(self.reports[-3:], [original] * 3)
+                self.assertEqual(self.quote['state'], expected)
+                self.assertTrue(service.pinpad_ready())
+                self.bank.invoke.assert_called_once()
+
+    def test_recovery_rechecks_after_interrupted_status_and_refuses_mismatched_order(self):
+        service = self.bridge()
+        self.preview(service)
+        self.failure = True
+        self.assertEqual(service.request('start', self.data)['state'], 'unavailable')
+        self.failure = False
+        with patch('vg_sync.post', side_effect=IncompleteRead(b'')):
+            self.assertEqual(service.retry_saved()['state'], 'unavailable')
+        with patch.dict(self.quote, reference=46):
+            self.assertEqual(service.retry_saved()['state'], 'review')
+        self.assertEqual(len(self.reports), 1)
+        self.assertFalse(service.pinpad_ready())
+        self.assertEqual(service.retry_saved()['state'], 'fulfilled')
+        self.bank.invoke.assert_called_once()
+
+    def test_background_never_resolves_unknown_bank_outcome(self):
+        service = self.bridge()
+        self.preview(service)
+        self.bank.invoke.side_effect = None
+        self.bank.invoke.return_value = {}
+        self.assertEqual(service.request('start', self.data)['state'], 'review')
+        stop = Mock()
+        stop.wait.side_effect = [False, False, True]
+        with patch('vg_sync.post') as post:
+            service.recover_reports(stop)
+            post.assert_not_called()
+        self.assertFalse(service.pinpad_ready())
+        self.bank.invoke.assert_called_once()
 
     def test_restart_after_lost_report_rechecks_order_before_delivery(self):
         service = self.bridge()

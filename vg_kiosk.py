@@ -337,6 +337,12 @@ def main():
                     recovered = web.checkout.retry_saved()
                     if recovered:
                         print('[UPOS] Saved payment report:', recovered['state'], flush=True)
+                    stop_reports = threading.Event()
+                    reporter = threading.Thread(target=web.checkout.recover_reports, args=(stop_reports,),
+                                                name='vg-payment-recovery', daemon=True)
+                    reporter.start()
+                    stack.callback(reporter.join, 2)
+                    stack.callback(stop_reports.set)
             else:
                 web.checkout = vg_payment.Checkout(server, printer=printer)
         if catalog_ui:
