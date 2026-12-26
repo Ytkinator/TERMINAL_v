@@ -26,12 +26,14 @@ def open_z2():
              and re.fullmatch(r'COM[1-9][0-9]*', p.device, re.I)]
     if len(ports) != 1:
         raise ReaderPortError(len(ports) > 1)
-    return serial.Serial(ports[0], baudrate=9600, timeout=0.15)
+    return serial.Serial(ports[0], baudrate=9600, timeout=0.15, write_timeout=0.5)
 
 
 # Renewed by the active page. Release the port if the browser goes away.
 LEASE_SECONDS = 12
 RESTART_COOLDOWN = 60
+RECOVERY_ATTEMPTS = 12
+RECHECK_SECONDS = 2.0
 
 
 def restart_z2():
@@ -47,6 +49,31 @@ def restart_z2():
     except subprocess.TimeoutExpired:
         return False
     return result.returncode == 0
+
+
+def check_z2(port, active):
+    """IronLogic's read-only I command. Never pass diagnostic lines to the UID parser."""
+    if not active():
+        return False
+    port.reset_input_buffer()
+    if port.write(b'I') != 1:
+        return False
+    reply = bytearray()
+    for _ in range(10):
+        if not active():
+            return False
+        chunk = port.read(128)
+        if not chunk and reply:
+            break
+        if any(b == 0 or b >= 128 for b in chunk):
+            return False
+        reply.extend(chunk)
+    else:
+        return False
+    upper = reply.upper()
+    return (upper.endswith((b'\r', b'\n')) and b'IRONLOGIC' in upper and b'USB' in upper
+            and re.search(br'Z[ -]?2(?![0-9])', upper) is not None
+            and re.search(br'S/N[ :=#.-]*[A-Z0-9]+', upper) is not None)
 
 
 def read_frame(port, active, ready):
@@ -92,6 +119,7 @@ class Reader:
         self.open = opener
         self.restart = restart
         self.next_restart = 0
+        self.needs_check = False
         self.hardware = threading.Lock()
         self.lock = threading.Lock()
         self.token = None
@@ -146,8 +174,6 @@ class Reader:
             if not active():
                 return
             result = self._read(active, publish, stopped)
-        if result['state'] == 'corrupt':
-            result = {'state': 'unavailable'}
         publish(result)
         # Discard an unclaimed number even if no more requests reach this process.
         if result['state'] == 'read' and not stopped.wait(max(0, self.deadline - time.monotonic())):
@@ -156,39 +182,76 @@ class Reader:
                     self._expire()
 
     def _read(self, active, publish, stopped):
-        stage = 'open_failed'
-        try:
-            with self.open() as port:
-                stage = 'read_failed'
-                result = read_frame(port, active, lambda: publish({'state': 'waiting'}))
-            if result['state'] != 'corrupt' or not active() or time.monotonic() < self.next_restart:
-                return result
-
-            # Close the port first. Only one restart and one new read per session.
-            self.next_restart = time.monotonic() + RESTART_COOLDOWN
-            publish({'state': 'recovering'})
-            stage = 'restart_failed'
-            if not active():
-                return {'state': 'expired'}
-            if not self.restart():
-                failure('reader', stage)
+        # Serialize recovery across guests, including a previous cancelled probe.
+        restarted = False
+        attempts = 0
+        while active():
+            checking = self.needs_check
+            if checking:
+                if attempts >= RECOVERY_ATTEMPTS:
+                    failure('reader', 'recovery_exhausted')
+                    return {'state': 'unavailable'}
+                attempts += 1
+                publish({'state': 'recovering'})
+            stage = 'open_failed'
+            try:
+                with self.open() as port:
+                    stage = 'probe_failed'
+                    if checking and not check_z2(port, active):
+                        if attempts == 1 and active():
+                            failure('reader', 'probe_unconfirmed')
+                    elif active():
+                        if checking:
+                            failure('reader', 'probe_confirmed')
+                            self.needs_check = False
+                        stage = 'read_failed'
+                        ready = {'state': 'waiting'}
+                        if checking:
+                            ready['reconnected'] = True
+                        result = read_frame(port, active, lambda: publish(ready))
+                        if result['state'] != 'corrupt':
+                            return result
+                        self.needs_check = True
+                        if restarted:
+                            failure('reader', 'noise_after_restart')
+            except ReaderPortError as error:
+                if error.multiple or not checking:
+                    failure('reader', 'multiple_readers' if error.multiple else 'reader_not_found')
+                    return {'state': 'unavailable'}
+                stopped.wait(0.5)
+                continue
+            except OSError as error:
+                failure('reader', stage, error=error)
+                if not checking and stage == 'open_failed':
+                    return {'state': 'unavailable'}
+                # The adapter can disappear briefly while Windows re-enumerates USB.
+                self.needs_check = True
+                if stage != 'probe_failed':
+                    stopped.wait(0.5)
+                    continue
+                # A probe I/O error on an open port follows the same restart
+                # limits as a missing or malformed reply.
+            except (ImportError, ValueError, RuntimeError) as error:
+                failure('reader', stage, error=error)
                 return {'state': 'unavailable'}
 
-            # Windows may report success before FTDI has re-created the port.
-            for attempt in range(12):
-                if stopped.wait(0.5) or not active():
-                    return {'state': 'expired'}
-                try:
-                    connection = self.open()
-                except OSError as error:
-                    if attempt == 11 or (isinstance(error, ReaderPortError) and error.multiple):
-                        raise
-                    continue
-                with connection as port:
-                    stage = 'read_failed'
-                    return read_frame(port, active, lambda: publish({'state': 'waiting', 'reconnected': True}))
-        except (OSError, ImportError, ValueError, RuntimeError) as error:
-            if isinstance(error, ReaderPortError):
-                stage = 'multiple_readers' if error.multiple else 'reader_not_found'
-            failure('reader', stage, error=error)
-            return {'state': 'unavailable'}
+            if not active():
+                break
+            publish({'state': 'recovering'})
+            if restarted or time.monotonic() < self.next_restart:
+                if not restarted and not checking:
+                    failure('reader', 'restart_cooldown')
+                stopped.wait(RECHECK_SECONDS)
+                continue
+
+            # Close COM first. Windows success only means that the driver restarted.
+            restarted = True
+            self.next_restart = time.monotonic() + RESTART_COOLDOWN
+            try:
+                ok = self.restart()
+            except (OSError, ValueError, RuntimeError) as error:
+                failure('reader', 'restart_failed', error=error)
+            else:
+                failure('reader', 'restart_completed' if ok else 'restart_failed')
+            stopped.wait(0.5)
+        return {'state': 'expired'}

@@ -9,6 +9,10 @@ from contextlib import nullcontext
 import vg_reader as reader
 
 
+INFO = b'\r\nIronLogic Z-2 USB\r\nS/N: TEST01\r\n'
+NOISE = b'\x00\x80\x00\xff'
+
+
 class ReaderTests(unittest.TestCase):
     def setUp(self):
         src = str(Path(__file__).resolve().parents[3] / 'eski-reader')
@@ -28,7 +32,7 @@ class ReaderTests(unittest.TestCase):
             serial.Serial.assert_not_called()
             ports.comports.return_value = [bank, good]
             reader.open_z2()
-            serial.Serial.assert_called_once_with('COM6', baudrate=9600, timeout=0.15)
+            serial.Serial.assert_called_once_with('COM6', baudrate=9600, timeout=0.15, write_timeout=0.5)
 
     def test_read_only_once(self):
         port = Mock()
@@ -121,7 +125,8 @@ class ReaderTests(unittest.TestCase):
     def test_binary_noise_without_newline_restarts_only_after_close(self):
         first, second = Mock(), Mock()
         first.read.side_effect = [b'\x00', b'\xf0', b'\x00\x80']
-        second.read.return_value = b'iCode[00001234]\r'
+        second.write.return_value = 1
+        second.read.side_effect = [INFO, b'', b'iCode[00001234]\r']
         closed, restarting, resume = Event(), Event(), Event()
 
         class FirstPort(nullcontext):
@@ -145,11 +150,14 @@ class ReaderTests(unittest.TestCase):
                 break
             time.sleep(.01)
         self.assertEqual(result, {'state': 'read', 'card_number': '00001234'})
-        second.reset_input_buffer.assert_called_once()
+        second.write.assert_called_once_with(b'I')
+        self.assertEqual(second.reset_input_buffer.call_count, 2)
         self.assertEqual(session.request('poll', 'test'), {'state': 'expired'})
 
+    @patch.object(reader, 'RECHECK_SECONDS', 0)
     def test_no_restart_loop_or_reuse_of_corrupted_card(self):
         port = Mock()
+        port.write.return_value = 1
         port.read.return_value = b'\x00\xff\riCode[00001234]\r'
         reset = Mock(return_value=True)
         session = reader.Reader(lambda: nullcontext(port), reset)
@@ -178,8 +186,10 @@ class ReaderTests(unittest.TestCase):
         opener.assert_called_once_with()
         self.assertEqual(session.request('poll','first'), {'state':'expired'})
 
+    @patch.object(reader, 'RECHECK_SECONDS', 0)
     def test_failed_restart_releases_reader_and_no_restart_for_unrecognized_text(self):
         port = Mock()
+        port.write.return_value = 1
         reset = Mock(return_value=False)
         session = reader.Reader(lambda: nullcontext(port), reset)
         for token, line, expected in [('a', b'garbage\r', 'invalid'), ('b', b'\x00'*4, 'unavailable')]:
@@ -201,4 +211,89 @@ class ReaderTests(unittest.TestCase):
                 break
             time.sleep(.005)
         self.assertEqual(result['state'], 'read')
+        reset.assert_not_called()
+
+    def test_probe_rejects_bad_or_incomplete_responses(self):
+        for bad in (b'', NOISE, b'iCode[00000001]\r', INFO.rstrip(),
+                    INFO.replace(b'Z-2', b'Z-20'), INFO.replace(b'TEST01', b''), INFO + NOISE):
+            port = Mock()
+            port.write.return_value = 1
+            port.read.side_effect = [bad] + [b''] * 10
+            self.assertFalse(reader.check_z2(port, lambda: True))
+            port.write.assert_called_once_with(b'I')
+
+    @patch.object(reader, 'RECHECK_SECONDS', 0)
+    def test_noise_after_usb_restart_recovers_in_same_session_without_stale_uid(self):
+        port = Mock()
+        port.write.return_value = 1
+        port.read.side_effect = [
+            NOISE, NOISE, INFO[:10], INFO[10:], b'', NOISE,
+            INFO + b'iCode[0000AAAA]\r', b'', b'iCode[0000BBBB]\r']
+        reset = Mock(return_value=True)
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        session.request('start', 'test')
+        for _ in range(200):
+            result = session.request('poll', 'test')
+            if result['state'] == 'read':
+                break
+            time.sleep(.01)
+        self.assertEqual(result, {'state': 'read', 'card_number': '0000BBBB'})
+        self.assertEqual(port.write.call_count, 3)
+        reset.assert_called_once_with()
+
+    @patch.object(reader, 'RECHECK_SECONDS', 0)
+    @patch.object(reader, 'RECOVERY_ATTEMPTS', 2)
+    def test_failed_probe_does_not_disable_next_restart(self):
+        port = Mock()
+        port.write.return_value = 1
+        port.read.return_value = NOISE
+        reset = Mock(return_value=True)
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        for token in ('first', 'cooldown'):
+            session.request('start', token)
+            session.worker.join(2)
+            self.assertEqual(session.request('poll', token)['state'], 'unavailable')
+        reset.assert_called_once_with()
+        session.next_restart = time.monotonic() - 1
+        port.read.side_effect = [NOISE, INFO, b'', b'iCode[0000CCCC]\r']
+        session.request('start', 'later')
+        for _ in range(200):
+            result = session.request('poll', 'later')
+            if result['state'] == 'read':
+                break
+            time.sleep(.01)
+        self.assertEqual(result, {'state': 'read', 'card_number': '0000CCCC'})
+        self.assertEqual(reset.call_count, 2)
+
+    def test_probe_io_error_can_restart_once_and_resume(self):
+        port = Mock()
+        port.write.side_effect = [OSError('write timeout'), 1]
+        port.read.side_effect = [INFO, b'', b'iCode[0000DDDD]\r']
+        reset = Mock(return_value=True)
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        session.needs_check = True
+        session.request('start', 'test')
+        for _ in range(200):
+            result = session.request('poll', 'test')
+            if result['state'] == 'read':
+                break
+            time.sleep(.01)
+        self.assertEqual(result, {'state': 'read', 'card_number': '0000DDDD'})
+        reset.assert_called_once_with()
+        self.assertFalse(session.needs_check)
+
+    def test_cancel_during_probe_does_not_leak_data_or_trigger_restart(self):
+        port, reset = Mock(), Mock()
+        port.write.return_value = 1
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        session.needs_check = True
+        def cancel(_):
+            session.request('cancel', 'one')
+            return INFO + b'iCode[0000AAAA]\r'
+        port.read.side_effect = cancel
+        session.request('start', 'one')
+        session.worker.join(1)
+        self.assertFalse(session.worker.is_alive())
+        self.assertEqual(session.request('poll', 'one'), {'state': 'expired'})
+        self.assertTrue(session.needs_check)
         reset.assert_not_called()
