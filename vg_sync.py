@@ -4,6 +4,7 @@ Only published catalog fields are cached. Per-source atomic files allow a
 working catalog to survive a restart, a failed sync or a widget outage.
 """
 from datetime import date, timedelta
+from http.client import IncompleteRead
 import hashlib
 import json
 import math
@@ -19,6 +20,7 @@ from vg_diagnostics import failure
 
 RENT = 'https://stkvg.ru/api/v1/widget/catalog/rent'
 QUOTE = 'https://stkvg.ru/api/v1/widget/quote'
+RESORT_MAX_AGE = 6
 INTERVALS = {'catalog': 120, 'rates': 300, 'limits': 300, 'rent': 600, 'resort': 1, 'tickets': 120, 'hours': 60}
 
 
@@ -203,6 +205,12 @@ def load_rent():
     return {'enabled': True, 'minutes': minutes, 'dates': sorted(dates), 'offers': list(offers.values())}
 
 
+def temporary_resort_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in (408, 429) or 500 <= error.code < 600
+    return isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError, IncompleteRead))
+
+
 class Snapshot:
     def __init__(self, server, directory):
         identity = [server.BACKEND_API_BASE_URL, server.TERMINAL_ID, server.TERMINAL_NAME]
@@ -233,7 +241,8 @@ class Snapshot:
     def refresh(self, key):
         data = self.loaders[key]()
         raw = json.dumps(data, sort_keys=True).encode()
-        entry = {'data': data, 'key': key, 'scope': self.scope, 'updated': int(time.time()),
+        now = time.time()
+        entry = {'data': data, 'key': key, 'scope': self.scope, 'updated': now if key == 'resort' else int(now),
                  'checksum': hashlib.sha256(raw).hexdigest()}
         # Heartbeats only refresh memory. Persist a changed map, not a file per second.
         with self.lock:
@@ -255,11 +264,14 @@ class Snapshot:
 
     def view(self):
         now = time.time()
+        result = {}
         with self.lock:
-            return {k: {'data': v['data'], 'updated': v['updated'],
-                        'stale': k in self.failed or not -1 <= now-v['updated'] <= (
-                            6 if k == 'resort' else INTERVALS[k]+60)}
-                    for k, v in self.entries.items()}
+            for key, entry in self.entries.items():
+                age = now - entry['updated']
+                expired = age >= RESORT_MAX_AGE if key == 'resort' else age > INTERVALS[key]+60
+                result[key] = {'data': entry['data'], 'updated': entry['updated'],
+                               'stale': key in self.failed or age < -1 or expired}
+        return result
 
     def run(self, key):
         failures = 0
@@ -273,12 +285,14 @@ class Snapshot:
                 if failures == 0:
                     failure(key, 'refresh_failed', error=error)
                 # A failed source must neither replace a good snapshot nor stop the worker.
-                with self.lock:
-                    self.failed.add(key)
+                # A missed poll does not invalidate a recent map or extend its lifetime.
+                if key != 'resort' or not temporary_resort_error(error):
+                    with self.lock:
+                        self.failed.add(key)
                 wait = 45
                 # Retry only read-only CRM feeds on transport failures. Keep checkout
                 # disabled until a fresh catalog passes validation and is saved.
-                if (key in ('catalog', 'hours', 'resort')
+                if (key in ('catalog', 'hours')
                         and isinstance(error, (TimeoutError, ConnectionError, urllib.error.URLError))
                         and not isinstance(error, urllib.error.HTTPError)):
                     wait = (2, 8, 45)[min(failures, 2)]

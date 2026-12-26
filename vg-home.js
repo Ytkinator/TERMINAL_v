@@ -24,6 +24,8 @@ let selected = 0, limits;
 
 function tick() {
   const now = new Date();
+  // Expire the board even while a local request is still in flight.
+  if (screenName === 'home' && resortEntry && !currentResort().fresh) renderResort();
   if (viewedDate && viewedDate !== today() && ['pass','rent','tickets'].includes(screenName) && !kioskPayment.active()) openView('home');
   $('#date').textContent = day.format(now);
   $('#clock time').textContent = time.format(now);
@@ -67,19 +69,21 @@ async function syncLocal() {
 
 // Do not run the shopping/catalog refresh loop on a resort update. This feed is
 // entirely local: one background worker per kiosk contacts the CRM.
+const resortMaxAge = 6;
+const resortStart = Date.now();
 let resortEntry, boardVersion;
 function currentResort() {
   const age = Date.now()/1000 - resortEntry?.updated;
   const plan = resortEntry?.data;
-  const fresh = !!plan?.enabled && !resortEntry.stale && age >= -1 && age < 7 && plan.today === today();
+  const fresh = !!plan?.enabled && !resortEntry.stale && age >= -1 && age < resortMaxAge && plan.today === today();
   return {plan,fresh};
 }
 
 async function syncResort() {
   try {
     const next = await get('/api/vg/snapshot?only=resort',{signal:AbortSignal.timeout(1800),cache:'no-store'});
-    if (next.resort) resortEntry = next.resort;
-    else if (resortEntry) resortEntry.stale = true;
+    // Keep the original timestamp across a missed poll. Honor explicit stale or empty replies.
+    if (!next.unavailable) resortEntry = next.resort;
     if (screenName === 'home') renderResort();
   } finally {
     setTimeout(syncResort,600);
@@ -87,6 +91,8 @@ async function syncResort() {
 }
 
 function renderResort() {
+  // On a cold start the local service may still be fetching its first map.
+  if (!boardVersion && !resortEntry && Date.now()-resortStart < resortMaxAge*1000) return;
   const {plan,fresh} = currentResort();
   const version = JSON.stringify([plan,fresh]);
   if (boardVersion === version) return;

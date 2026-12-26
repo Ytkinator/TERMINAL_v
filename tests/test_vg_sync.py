@@ -5,7 +5,7 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import vg_sync as sync
 
@@ -158,6 +158,35 @@ class LocalCatalog(unittest.TestCase):
             self.service.loaders['limits'] = lambda: {'enabled': False}
             self.assertRaises(OSError, self.service.refresh, 'limits')
         self.assertTrue(sync.Snapshot(profile(), self.directory).view()['limits']['data']['enabled'])
+
+    def test_resort_retries_preserve_only_recent_confirmed_statuses(self):
+        service = self.service
+
+        def http(code):
+            return sync.urllib.error.HTTPError('test', code, '', {}, None)
+
+        with patch.object(sync.time, 'time', return_value=1000) as now:
+            service.loaders['resort'] = lambda: {'status': 'open'}
+            service.refresh('resort')
+            attempts = [TimeoutError(), http(503), ConnectionResetError(), {'status': 'closed'},
+                        http(403), TimeoutError(), {'status': 'open'}, ValueError()]
+            timestamps = iter([1002, 1005, 1006, 1007, 1008, 1009, 1010, 1011])
+            seen = []
+
+            def wait(seconds):
+                entry = service.view()['resort']
+                seen.append((seconds, entry['updated'], entry['stale'], entry['data']['status']))
+                now.return_value = next(timestamps, None)
+                if now.return_value is None:
+                    service.stop.set()
+
+            now.return_value = next(timestamps)
+            with patch.dict(service.loaders, resort=Mock(side_effect=attempts)), patch.object(service.stop, 'wait', wait):
+                service.run('resort')
+            self.assertEqual(seen, [
+                (1, 1000, False, 'open'), (2, 1000, False, 'open'), (5, 1000, True, 'open'),
+                (1, 1007, False, 'closed'), (1, 1007, True, 'closed'), (2, 1007, True, 'closed'),
+                (1, 1010, False, 'open'), (1, 1010, True, 'open')])
 
     def test_quick_crm_recovery_does_not_enable_a_stale_catalog(self):
         service = self.service
