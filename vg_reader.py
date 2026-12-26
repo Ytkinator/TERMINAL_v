@@ -1,5 +1,8 @@
 """One-shot local Z-2 scan. A live kiosk may wait indefinitely, a lost session cannot."""
+import os
+from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -28,6 +31,22 @@ def open_z2():
 
 # Renewed by the active page. Release the port if the browser goes away.
 LEASE_SECONDS = 12
+RESTART_COOLDOWN = 60
+
+
+def restart_z2():
+    """Request the fixed, administrator-provisioned action. No guest or serial data."""
+    if sys.platform != 'win32':
+        return False
+    shell = Path(os.environ['SystemRoot']) / 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    script = Path(__file__).with_name('vg-reader-recovery.ps1').read_text(encoding='ascii')
+    try:
+        result = subprocess.run([str(shell), '-NoProfile', '-NonInteractive', '-Command', script],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=22, creationflags=subprocess.CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return False
+    return result.returncode == 0
 
 
 def read_frame(port, active, ready):
@@ -41,6 +60,12 @@ def read_frame(port, active, ready):
         if not chunk:
             continue
         buffer.extend(chunk)
+        # Z-2 sends ASCII. A failing adapter can emit NUL/high bytes for
+        # minutes without a line ending. Never treat a quiet port as a fault.
+        noise = sum(b == 0 or b >= 128 for b in buffer)
+        if noise >= 4 or (noise and (b'\r' in buffer or b'\n' in buffer)):
+            failure('reader', 'binary_noise')
+            return {'state': 'corrupt'}
         if len(buffer) > 1024:
             failure('reader', 'frame_overflow')
             return {'state': 'invalid'}
@@ -63,8 +88,11 @@ def read_frame(port, active, ready):
 
 
 class Reader:
-    def __init__(self, opener=open_z2):
+    def __init__(self, opener=open_z2, restart=restart_z2):
         self.open = opener
+        self.restart = restart
+        self.next_restart = 0
+        self.hardware = threading.Lock()
         self.lock = threading.Lock()
         self.token = None
         self.stopped = threading.Event()
@@ -82,27 +110,26 @@ class Reader:
             if now >= self.deadline:
                 self._expire()
             if action == 'start' and self.token != token:
-                previous = self.worker
                 self.stopped.set()
                 self.stopped = threading.Event()
                 self.result = {'state': 'opening'}
                 self.token = token
                 self.deadline = now + LEASE_SECONDS
                 self.worker = threading.Thread(target=self._scan, daemon=True,
-                                               args=(previous, self.stopped))
+                                               args=(self.stopped,))
                 self.worker.start()
             if self.token != token:
                 return {'state': 'expired'}
             if action == 'cancel':
                 self._expire()
-            if action == 'poll' and self.result['state'] in ('waiting', 'opening'):
+            if action == 'poll' and self.result['state'] in ('waiting', 'opening', 'recovering'):
                 self.deadline = now + LEASE_SECONDS
             result = self.result
             if result['state'] == 'read':
                 self._expire()
             return result
 
-    def _scan(self, previous, stopped):
+    def _scan(self, stopped):
         def active():
             return not stopped.is_set() and time.monotonic() < self.deadline
 
@@ -114,19 +141,12 @@ class Reader:
                     else:
                         self._expire()
 
-        if previous is not None:
-            previous.join(timeout=1)
-        if not active():
-            return
-        stage = 'open_failed'
-        try:
-            with self.open() as port:
-                stage = 'read_failed'
-                result = read_frame(port, active, lambda: publish({'state': 'waiting'}))
-        except (OSError, ImportError, ValueError, RuntimeError) as error:
-            if isinstance(error, ReaderPortError):
-                stage = 'multiple_readers' if error.multiple else 'reader_not_found'
-            failure('reader', stage, error=error)
+        # Serialize port ownership across cancellation, USB restart and new scans.
+        with self.hardware:
+            if not active():
+                return
+            result = self._read(active, publish, stopped)
+        if result['state'] == 'corrupt':
             result = {'state': 'unavailable'}
         publish(result)
         # Discard an unclaimed number even if no more requests reach this process.
@@ -134,3 +154,41 @@ class Reader:
             with self.lock:
                 if self.stopped is stopped:
                     self._expire()
+
+    def _read(self, active, publish, stopped):
+        stage = 'open_failed'
+        try:
+            with self.open() as port:
+                stage = 'read_failed'
+                result = read_frame(port, active, lambda: publish({'state': 'waiting'}))
+            if result['state'] != 'corrupt' or not active() or time.monotonic() < self.next_restart:
+                return result
+
+            # Close the port first. Only one restart and one new read per session.
+            self.next_restart = time.monotonic() + RESTART_COOLDOWN
+            publish({'state': 'recovering'})
+            stage = 'restart_failed'
+            if not active():
+                return {'state': 'expired'}
+            if not self.restart():
+                failure('reader', stage)
+                return {'state': 'unavailable'}
+
+            # Windows may report success before FTDI has re-created the port.
+            for attempt in range(12):
+                if stopped.wait(0.5) or not active():
+                    return {'state': 'expired'}
+                try:
+                    connection = self.open()
+                except OSError as error:
+                    if attempt == 11 or (isinstance(error, ReaderPortError) and error.multiple):
+                        raise
+                    continue
+                with connection as port:
+                    stage = 'read_failed'
+                    return read_frame(port, active, lambda: publish({'state': 'waiting', 'reconnected': True}))
+        except (OSError, ImportError, ValueError, RuntimeError) as error:
+            if isinstance(error, ReaderPortError):
+                stage = 'multiple_readers' if error.multiple else 'reader_not_found'
+            failure('reader', stage, error=error)
+            return {'state': 'unavailable'}

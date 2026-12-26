@@ -33,7 +33,7 @@ const base='http://localhost:19998';
         assert.equal(req.method(),'POST');
         if(action==='start')sessions.push(token);
         return route.fulfill({json:state==='read' ? {state,card_number:'000AB123'} :
-          state==='bad-read' ? {state:'read'} : {state}});
+          state==='bad-read' ? {state:'read'} : state==='reconnected' ? {state:'waiting',reconnected:true} : {state}});
       }
       errors.push(file);
       return route.abort();
@@ -83,6 +83,15 @@ const base='http://localhost:19998';
     assert.equal(await page.locator('.passSteps').count(),0);
     await page.clock.fastForward(181000);
     assert(await page.getByText('Приложите скипасс').isVisible());
+    const starts = sessions.length;
+    state='recovering';
+    await page.getByText('Перезапускаем считыватель…').waitFor();
+    assert.equal(await page.locator('[data-pass=retry]').count(),0);
+    assert(await cardHint.isHidden());
+    state='reconnected';
+    await page.getByText('Приложите скипасс ещё раз').waitFor();
+    assert(await cardHint.isVisible());
+    assert.equal(sessions.length,starts);
     await step('list');
     await page.clock.fastForward(91000);
     await page.locator('#home').waitFor();

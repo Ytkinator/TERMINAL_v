@@ -117,3 +117,88 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(session.request('cancel','second'), {'state':'expired'})
         session.worker.join(2)
         self.assertEqual(session.request('poll','second'), {'state':'expired'})
+
+    def test_binary_noise_without_newline_restarts_only_after_close(self):
+        first, second = Mock(), Mock()
+        first.read.side_effect = [b'\x00', b'\xf0', b'\x00\x80']
+        second.read.return_value = b'iCode[00001234]\r'
+        closed, restarting, resume = Event(), Event(), Event()
+
+        class FirstPort(nullcontext):
+            def __exit__(self, *args):
+                closed.set()
+
+        def reset():
+            if closed.is_set():
+                restarting.set()
+            return resume.wait(2)
+
+        opener = Mock(side_effect=[FirstPort(first), reader.ReaderPortError(False), nullcontext(second)])
+        session = reader.Reader(opener, reset)
+        session.request('start', 'test')
+        self.assertTrue(restarting.wait(1))
+        self.assertEqual(session.request('poll', 'test'), {'state': 'recovering'})
+        resume.set()
+        for _ in range(250):
+            result = session.request('poll', 'test')
+            if result['state'] == 'read':
+                break
+            time.sleep(.01)
+        self.assertEqual(result, {'state': 'read', 'card_number': '00001234'})
+        second.reset_input_buffer.assert_called_once()
+        self.assertEqual(session.request('poll', 'test'), {'state': 'expired'})
+
+    def test_no_restart_loop_or_reuse_of_corrupted_card(self):
+        port = Mock()
+        port.read.return_value = b'\x00\xff\riCode[00001234]\r'
+        reset = Mock(return_value=True)
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        for token in ('one', 'two'):
+            session.request('start', token)
+            session.worker.join(2)
+            self.assertEqual(session.request('poll', token), {'state':'unavailable'})
+        reset.assert_called_once_with()
+
+    def test_cancel_during_restart_does_not_reopen(self):
+        port = Mock()
+        port.read.return_value = b'\x00' * 14 + b'\xfe' * 10
+        resetting, release = Event(), Event()
+
+        def reset():
+            resetting.set()
+            return release.wait(2)
+
+        opener = Mock(return_value=nullcontext(port))
+        session = reader.Reader(opener, reset)
+        session.request('start','first')
+        self.assertTrue(resetting.wait(1))
+        session.request('cancel','first')
+        release.set()
+        session.worker.join(1)
+        opener.assert_called_once_with()
+        self.assertEqual(session.request('poll','first'), {'state':'expired'})
+
+    def test_failed_restart_releases_reader_and_no_restart_for_unrecognized_text(self):
+        port = Mock()
+        reset = Mock(return_value=False)
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        for token, line, expected in [('a', b'garbage\r', 'invalid'), ('b', b'\x00'*4, 'unavailable')]:
+            port.read.return_value = line
+            session.request('start', token)
+            session.worker.join(1)
+            self.assertEqual(session.request('poll', token), {'state': expected})
+        reset.assert_called_once_with()
+
+    def test_silence_and_card_removal_do_not_restart(self):
+        port = Mock()
+        port.read.side_effect = [b'', b'No card\r\n', b'', b'iCode[00001234]\r']
+        reset = Mock()
+        session = reader.Reader(lambda: nullcontext(port), reset)
+        session.request('start', 'test')
+        for _ in range(100):
+            result = session.request('poll', 'test')
+            if result['state'] == 'read':
+                break
+            time.sleep(.005)
+        self.assertEqual(result['state'], 'read')
+        reset.assert_not_called()

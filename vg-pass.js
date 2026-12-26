@@ -176,14 +176,16 @@ const skipass = (() => {
   function message(state) {
     const statuses = {
       opening:['loader','Подключаем считыватель…','Подождите, пока считыватель будет готов.'],
+      recovering:['loader','Перезапускаем считыватель…','Уберите карту и дождитесь приглашения.'],
+      reconnected:['nfc','Приложите скипасс ещё раз','Считыватель снова подключён. Поднесите одну карту курорта и удерживайте до подтверждения.'],
       waiting:['nfc','Приложите скипасс','Поднесите карту курорта к считывателю и удерживайте до подтверждения. Банковская карта сейчас не нужна.'],
       invalid:['circle-alert','Карту не удалось считать','Уберите карту и приложите один скипасс ещё раз.'],
       unavailable:['unplug','Считыватель недоступен','Повторите попытку или обратитесь в кассу курорта.']
     };
     const [image,heading,detail] = statuses[state] || statuses.unavailable;
-    const cardHint = state==='waiting' && !choice.storage
+    const cardHint = (state==='waiting' || state==='reconnected') && !choice.storage
       ? '<p class="cardHint">Если у вас нет карты курорта - приобрести её можно на кассе</p>' : '';
-    const retry = state==='opening' || state==='waiting' ? '' :
+    const retry = !['invalid','unavailable'].includes(state) ? '' :
       '<button class="primary" data-pass="retry">'+icon('refresh-cw')+'Попробовать ещё раз</button>';
     $('#scanBox').innerHTML = '<div class="scanState">'+icon(image)+'<h2>'+heading+'</h2><p>'+detail+'</p>'+cardHint+'</div>'+retry;
     lucide.createIcons();
@@ -198,15 +200,16 @@ const skipass = (() => {
     render(title(choice.storage ? 'Хранение' : 'Пополнение скипасса')+summary()+
       '<div id="scanBox" class="stack" aria-live="polite"></div>', change);
     message('opening');
-    let waiting = false;
+    let shown = 'opening';
     async function check(action) {
       const result = await reader(action, token);
       if (scan !== token) return;
       const state = result.state;
-      if (state === 'opening' || state === 'waiting') {
-        if (!waiting && state === 'waiting') {
-          waiting = true;
-          message('waiting');
+      if (['opening','waiting','recovering'].includes(state)) {
+        const next = state === 'waiting' && result.reconnected ? 'reconnected' : state;
+        if (shown !== next) {
+          shown = next;
+          message(next);
         }
         pollTimer = setTimeout(()=>check('poll'),350);
         return;
@@ -222,7 +225,7 @@ const skipass = (() => {
           [8,10,14,16,20].includes(result.card_number.length) && /^[0-9A-F]+$/.test(result.card_number)) {
         review(result.card_number,result.scan_id);
       } else {
-        message(state === 'read' ? 'invalid' : state);
+        message(state === 'read' || state === 'invalid' ? 'invalid' : 'unavailable');
       }
     }
     check('start');
