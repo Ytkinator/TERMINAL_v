@@ -12,6 +12,7 @@ import urllib.error
 import uuid
 
 import vg_sync
+from vg_diagnostics import failure
 
 QR = re.compile(r'https://vg-admin\.eskimos\.ski/api/v1/terminal-checkout#[1-9][0-9]{0,17}\.[a-f0-9]{64}')
 STATES = {'ready', 'pending', 'processing', 'review', 'fulfilled', 'cancelled', 'failed', 'expired'}
@@ -57,6 +58,10 @@ def profile(view, checkout):
     return {**view, 'catalog': {**catalog, 'data': data}}
 
 
+class InvalidScan(ValueError):
+    """The local one-shot scan is absent, expired, changed or already consumed."""
+
+
 class Checkout:
     def __init__(self, server, bank=None, journal=None, signing_key=None, printer=None):
         self.api = vg_sync.terminal_api(server) + 'checkout/'
@@ -95,14 +100,14 @@ class Checkout:
         with self.scan_lock:
             scan = self.scan
             if not scan or scan[:2] != (token, data['card_number']) or scan[2] <= time.monotonic():
-                raise ValueError()
+                raise InvalidScan()
         result = self.remote('preview', data)
         if self.requires_scan(data) and not self.pinpad_ready():
             return {'state': 'unavailable', 'reason': 'pinpad'}
         if result['state'] in ('renewal', 'rule_change') or self.requires_scan(data):
             with self.scan_lock:
                 if self.scan != scan:
-                    raise ValueError()
+                    raise InvalidScan()
                 self.proposal = (data.copy(), result.get('offer'))
         return result
 
@@ -126,7 +131,7 @@ class Checkout:
     def consume_scan(self, data, offer):
         with self.scan_lock:
             if not self.scan or self.scan[2] <= time.monotonic() or self.proposal != (data, offer):
-                raise ValueError()
+                raise InvalidScan()
             self.scan = self.proposal = None
         if offer is not None:
             data['offer'] = offer
@@ -191,9 +196,20 @@ class Checkout:
         return clean
 
     def request(self, action, data):
-        result = self._request(action, data)
-        if self.printer and action in ('status', 'start') and isinstance(data, dict):
-            self.printer.observe(data.get('request_id'), result)
+        try:
+            result = self._request(action, data)
+            if self.printer and action in ('status', 'start') and isinstance(data, dict):
+                self.printer.observe(data.get('request_id'), result)
+        except Exception as error:
+            failure(action, 'unexpected', data, error)
+            raise
+        state = result.get('state')
+        if state in ('review', 'failed', 'expired', 'printer_unavailable', 'pinpad_unavailable'):
+            failure(action, state, data)
+        elif result.get('reason') == 'pinpad':
+            failure(action, 'pinpad_unavailable', data)
+        elif result.get('print_state') == 'unavailable':
+            failure(action, 'print_unavailable', data)
         return result
 
     def _request(self, action, data):
@@ -247,6 +263,7 @@ class Checkout:
                 self.consume_scan(data, offer)
             return self.start(data)
         except urllib.error.HTTPError as error:
+            failure(action, 'crm_http', data, error)
             if error.code == 422 and action in ('start', 'preview') and data.get('kind') in ('wallet', 'skipass'):
                 # Pass only the documented refusal, never provider text or card data.
                 try:
@@ -257,7 +274,8 @@ class Checkout:
                         and refusal.get('reason') == 'card_expired'):
                     return {'state': 'changed', 'reason': 'card_expired'}
             return {'state': {409: 'conflict', 422: 'changed', 410: 'expired'}.get(error.code, 'unavailable')}
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error):
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error) as error:
+            failure(action, 'invalid_scan' if isinstance(error, InvalidScan) else 'checkout_error', data, error)
             return {'state': 'unavailable'}
 
     def start(self, data):
@@ -298,6 +316,8 @@ class Checkout:
         outcome, reference = self.debit(data['amount'] * 100)
         with closing(sqlite3.connect(self.journal)) as db, db:
             db.execute('UPDATE operations SET outcome=?,reference=? WHERE request=?', (outcome, reference, request))
+        if outcome in ('declined', 'uncertain'):
+            failure('acquiring', outcome, data)
         return self.report(request, outcome, reference, data['amount'], quote['reference'])
 
     def debit_inpas(self, minor):
@@ -320,7 +340,8 @@ class Checkout:
     def report(self, request, outcome, reference, amount, checkout_id):
         try:
             result = self.remote('acquiring', {'request_id': request, 'outcome': outcome, 'reference': reference})
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as error:
+            failure('acquiring', 'crm_http', {'request_id': request}, error)
             # Even 409/422 here is after a possible debit. Never suggest a new purchase.
             return {'state': 'unavailable'}
         if (result.get('mode') != 'acquiring' or result.get('provider') is not None
@@ -346,6 +367,7 @@ class Checkout:
 
     def retry_saved(self):
         """Recover after losing the browser session. Never call a payment driver here."""
+        request = None
         try:
             with self.lock, closing(sqlite3.connect(self.journal)) as db:
                 row = db.execute("SELECT request,outcome,reference,amount,checkout_id FROM operations "
@@ -360,5 +382,6 @@ class Checkout:
                         or status['reference'] != checkout_id):
                     return {'state': 'review'}
                 return self.report(request, outcome, reference, amount, checkout_id)
-        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error):
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, sqlite3.Error) as error:
+            failure('recovery', 'recovery_error', {'request_id': request}, error)
             return {'state': 'unavailable'}

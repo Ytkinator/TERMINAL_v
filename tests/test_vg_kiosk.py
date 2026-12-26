@@ -1,12 +1,17 @@
 import base64
 import http.client
 import http.server
+import io
 import json
 import os
 import re
 import threading
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+import urllib.error
+from uuid import uuid4
 import tempfile
 from contextlib import closing
 
@@ -115,6 +120,38 @@ class KioskTests(unittest.TestCase):
         self.assertEqual(self.request('POST', '/api/categories', {}, vg.CATALOG_ORIGIN)[0], 200)
         crm.assert_called_once()
         self.assertTrue(crm.call_args.args[0].full_url.endswith('/api/v1/tickets/terminal/categories'))
+
+    @patch('vg_sync.post')
+    def test_failed_skipass_preview_is_traceable_through_the_local_api(self, post):
+        self.start_server(vg.Kiosk)
+        self.httpd.catalog_only = True
+        self.httpd.origin = vg.CATALOG_ORIGIN
+        self.httpd.checkout = vg.vg_payment.Checkout(SimpleNamespace(BACKEND_API_BASE_URL=vg.CRM, TERMINAL_CODE='private'))
+        self.httpd.snapshot = Mock()
+        self.httpd.snapshot.view.return_value = {'catalog': {'data': {'payment_mode': 'qr', 'payment_provider': 'tinkoff'},
+                                                            'stale': False}}
+        self.httpd.reader = Mock()
+        card = 'E002000000000022'
+        self.httpd.reader.request.return_value = {'state': 'read', 'card_number': card}
+        with tempfile.TemporaryDirectory() as directory, vg.recording(directory):
+            token = str(uuid4())
+            _, read = self.request('POST', '/api/vg/reader', {'action': 'poll', 'token': token}, vg.CATALOG_ORIGIN)
+            scan = json.loads(read)['scan_id']
+            attempt = dict(request_id=str(uuid4()), scan_id=scan, card_number=card, kind='skipass',
+                           mode='qr', provider='tinkoff', tariff_id=34, amount=3000)
+            post.side_effect = urllib.error.HTTPError('private', 422, '', {}, io.BytesIO(b'{"state":"changed"}'))
+            status, body = self.request('POST', '/api/vg/checkout/preview', attempt, vg.CATALOG_ORIGIN)
+            self.assertEqual((status, json.loads(body)), (200, {'state': 'changed'}))
+            post.assert_called_once()
+            self.assertTrue(post.call_args.args[0].endswith('/checkout/preview'))
+            self.assertNotIn('scan_id', post.call_args.args[1])
+            text = (Path(directory) / 'diagnostics.jsonl').read_text(encoding='utf-8')
+            event = json.loads(text)
+            self.assertEqual(event['request_id'], post.call_args.args[1]['request_id'])
+            self.assertEqual(event['http_status'], 422)
+            self.assertFalse(any(value in text for value in (card, token, scan, 'private')))
+            self.assertEqual(self.request('GET', '/diagnostics.jsonl')[0], 404)
+            self.assertEqual(self.request('GET', '/vg_diagnostics.py')[0], 404)
 
     def test_catalog_reader_scoped(self):
         self.start_server(vg.Kiosk)

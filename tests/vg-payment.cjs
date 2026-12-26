@@ -14,7 +14,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     const page=await browser.newPage({viewport:{width:1080,height:1920},hasTouch:true});
     const errors=[], starts=[],cancels=[],prints=[];
     let provider='tinkoff', mode='qr', state, order, remaining=179;
-    let change=false, renew=false, walletError=null, card='000AB123';
+    let change=false, renew=false, refused=false, walletError=null, card='000AB123';
     let configured=false, deviceOffline=false, previewId, partial=false, printError=false;
     const entry=data=>({data,stale:false,updated:Date.parse(date+'T12:00Z')/1000});
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
@@ -39,6 +39,10 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         catalog:entry({catalog_config,ticket_section_enabled:true,payment_mode:mode,payment_provider:provider,pinpad_enabled:configured&&mode==='acquiring',
           rental_card_enabled:true,skipass_topup_section_enabled:true,day_types_calendar:[{date,type:'working'}]})}});
       if(file==='/api/vg/reader') return route.fulfill({json:{state:'read',card_number:card,...(renew||configured?{scan_id:'test'}:{})}});
+      if(file==='/api/vg/checkout/preview' && refused) {
+        previewId=req.postDataJSON().request_id;
+        return route.fulfill({json:{state:'changed'}});
+      }
       if(file==='/api/vg/checkout/preview' && configured) {
         previewId=req.postDataJSON().request_id;
         if(deviceOffline) return route.fulfill({json:{state:'unavailable',reason:'pinpad'}});
@@ -92,6 +96,19 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     const fits=()=>page.locator('dialog').evaluate(el=>el.scrollHeight<=el.clientHeight+1 && el.scrollWidth<=el.clientWidth+1);
     const code=page.locator('.checkoutQR img');
     await page.clock.install({time:new Date(date+'T12:00:00Z')});
+    await page.goto(base,{waitUntil:'networkidle'});
+    renew=refused=true;
+    await tap('[data-action=pass]');
+    await tap('[data-pass=select]');
+    const refusal=page.locator('dialog[open]');
+    await refusal.getByText('Не удалось проверить скипасс',{exact:true}).waitFor();
+    assert.match(previewId,/^[0-9a-f-]{36}$/);
+    assert.match(await refusal.innerText(),/Деньги не списаны/);
+    assert.equal(await page.locator('[data-pass=pay]').count(),0);
+    assert.equal(starts.length,0);
+    await tap('[data-pass=back]');
+    await page.locator('[data-pass=select]').first().waitFor();
+    renew=refused=false;
     await page.goto(base,{waitUntil:'networkidle'});
     await tap('[data-action=tickets]');
     assert(await page.isDisabled('[data-trip=pay]'));

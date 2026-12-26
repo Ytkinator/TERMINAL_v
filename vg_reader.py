@@ -4,6 +4,14 @@ import sys
 import threading
 import time
 
+from vg_diagnostics import failure
+
+
+class ReaderPortError(OSError):
+    def __init__(self, multiple):
+        super().__init__('Expected a single Z-2')
+        self.multiple = multiple
+
 
 def open_z2():
     if sys.platform != 'win32':
@@ -14,7 +22,7 @@ def open_z2():
              if (p.vid, p.pid) == (0x0403, 0x1234)
              and re.fullmatch(r'COM[1-9][0-9]*', p.device, re.I)]
     if len(ports) != 1:
-        raise OSError('Expected a single Z-2')
+        raise ReaderPortError(len(ports) > 1)
     return serial.Serial(ports[0], baudrate=9600, timeout=0.15)
 
 
@@ -34,6 +42,7 @@ def read_frame(port, active, ready):
             continue
         buffer.extend(chunk)
         if len(buffer) > 1024:
+            failure('reader', 'frame_overflow')
             return {'state': 'invalid'}
         lines = re.split(br'[\r\n]', buffer)
         buffer = bytearray(lines.pop())
@@ -43,6 +52,12 @@ def read_frame(port, active, ready):
             card = parse_card_line(line.decode('ascii', 'replace'))
             if card and len(card.uid_hex) in (8, 10, 14, 16, 20) and card.uid_decimal:
                 return {'state': 'read', 'card_number': card.uid_hex}
+            if not card:
+                failure('reader', 'invalid_frame')
+            elif not card.uid_decimal:
+                failure('reader', 'empty_uid')
+            else:
+                failure('reader', 'unsupported_uid_length')
             return {'state': 'invalid'}
     return {'state': 'expired'}
 
@@ -103,10 +118,15 @@ class Reader:
             previous.join(timeout=1)
         if not active():
             return
+        stage = 'open_failed'
         try:
             with self.open() as port:
+                stage = 'read_failed'
                 result = read_frame(port, active, lambda: publish({'state': 'waiting'}))
-        except (OSError, ImportError, ValueError, RuntimeError):
+        except (OSError, ImportError, ValueError, RuntimeError) as error:
+            if isinstance(error, ReaderPortError):
+                stage = 'multiple_readers' if error.multiple else 'reader_not_found'
+            failure('reader', stage, error=error)
             result = {'state': 'unavailable'}
         publish(result)
         # Discard an unclaimed number even if no more requests reach this process.

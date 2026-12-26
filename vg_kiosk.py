@@ -21,6 +21,7 @@ import server
 import vg_public
 import vg_payment
 import vg_print
+from vg_diagnostics import failure, recording
 from vg_sync import Snapshot
 from vg_reader import Reader
 import payment_service as bank
@@ -153,32 +154,35 @@ class Kiosk(LocalOnly, server.TerminalHandler):
         if getattr(self.server, 'catalog_only', False):
             if self.path in ('/api/vg/checkout/start', '/api/vg/checkout/preview', '/api/vg/checkout/status',
                              '/api/vg/checkout/print') and getattr(self.server, 'checkout', None):
+                action = self.path.rsplit('/', 1)[1]
                 try:
                     size = int(self.headers.get('Content-Length', 0))
                     if not 0 < size <= 8192 or self.headers.get_content_type() != 'application/json':
-                        return self.send_error(400)
+                        raise ValueError()
                     request = json.loads(self.rfile.read(size))
                 except (ValueError, RecursionError):
+                    failure(action, 'invalid_request')
                     return self.send_error(400)
-                action = self.path.rsplit('/', 1)[1]
                 checkout = self.server.checkout
                 if action in ('start', 'preview') and isinstance(request, dict):
                     view = vg_payment.profile(self.server.snapshot.view(), checkout)
                     catalog = view.get('catalog', {}).get('data', {})
                     if (catalog.get('payment_mode') != request.get('mode')
                             or catalog.get('payment_provider') != request.get('provider')):
+                        failure(action, 'profile_conflict', request)
                         return self.reply({'state': 'conflict'})
                 return self.reply(checkout.request(action, request))
             if self.path == '/api/vg/reader':
                 try:
                     size = int(self.headers.get('Content-Length', 0))
                     if not 0 < size <= 160 or self.headers.get_content_type() != 'application/json':
-                        return self.send_error(400)
+                        raise ValueError()
                     request = json.loads(self.rfile.read(size))
                     action, token = request['action'], request['token']
                     if action not in ('start', 'poll', 'cancel') or not re.fullmatch(r'[0-9a-f-]{36}', token):
-                        return self.send_error(400)
+                        raise ValueError()
                 except (ValueError, KeyError, TypeError):
+                    failure('reader', 'invalid_request')
                     return self.send_error(400)
                 result = self.server.reader.request(action, token)
                 checkout = getattr(self.server, 'checkout', None)
@@ -315,6 +319,8 @@ def main():
         web = stack.enter_context(http.server.ThreadingHTTPServer(
             ('127.0.0.1', int(origin.rsplit(':', 1)[1])), Kiosk))
         web.catalog_only = catalog_ui
+        if catalog_ui and os.getenv('LOCALAPPDATA'):
+            stack.enter_context(recording(Path(os.environ['LOCALAPPDATA']) / 'VG-Kiosk'))
         if args.checkout:
             if args.pinpad == 'sber' and not queue_name:
                 queue_name = pinpad.printer

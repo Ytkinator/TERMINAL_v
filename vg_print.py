@@ -9,6 +9,8 @@ import sys
 import threading
 import time
 
+from vg_diagnostics import failure
+
 
 def valid_pages(kind, count, pages):
     if kind not in ('tickets', 'rent') or not isinstance(pages, list) or not 1 <= count <= 50 or len(pages) != count:
@@ -252,6 +254,7 @@ class GuestPrinter:
                     self.queue.send(job, pages, accepted)
                     sent = db.execute('SELECT sent FROM guest_print WHERE request=?', (request,)).fetchone()[0]
                     return {'print_state': 'queued' if sent == len(pages) else 'check', 'sent': sent}
-            except Exception:
+            except Exception as error:
+                failure('print', 'print_failed', {'request_id': request}, error)
                 # The driver may already have taken one or more pages. Do not resubmit.
                 return {'print_state': 'check'}

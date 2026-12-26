@@ -15,6 +15,7 @@ import urllib.error
 import urllib.request
 
 import vg_public
+from vg_diagnostics import failure
 
 RENT = 'https://stkvg.ru/api/v1/widget/catalog/rent'
 QUOTE = 'https://stkvg.ru/api/v1/widget/quote'
@@ -268,6 +269,9 @@ class Snapshot:
                 failures = 0
                 wait = INTERVALS[key]
             except Exception as error:
+                # Record the incident once, even when the resort feed polls every second.
+                if failures == 0:
+                    failure(key, 'refresh_failed', error=error)
                 # A failed source must neither replace a good snapshot nor stop the worker.
                 with self.lock:
                     self.failed.add(key)
