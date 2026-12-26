@@ -249,8 +249,10 @@ const skipass = (() => {
     const result=scanId?await kioskPayment.preview(itemData,scanId).catch(()=>({state:'unavailable'})):{state:'unchanged'};
     if (!reviewing || original!==choice || (scanId && !dialog.open)) return;
     if (!['renewal','rule_change','unchanged'].includes(result.state)) {
-      if (result.reason==='pinpad') {
-        modal('Оплата картой недоступна','<div class="orderReview"><p>Банковский терминал недоступен. Обратитесь в кассу.</p>'+
+      const hold=result.state==='unavailable' && kioskPayment.paymentHold(result.reason);
+      if (hold || result.reason==='pinpad') {
+        const [heading,,hint]=hold || ['Оплата картой недоступна',null,'Банковский терминал недоступен. Обратитесь в кассу.'];
+        modal(heading,'<div class="orderReview"><p role="status">'+hint+'</p>'+
           '<button class="passSecondary" data-pass="back">'+(storage?'К выбору суммы':'К тарифам')+'</button></div>',false);
         return;
       }

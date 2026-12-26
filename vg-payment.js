@@ -8,6 +8,19 @@ const kioskPayment = (() => {
     tickets:'Билеты готовы. Откройте их на телефоне на странице результата оплаты.'};
   const link = /^https:\/\/vg-admin\.eskimos\.ski\/api\/v1\/terminal-checkout#[1-9]\d{0,17}\.[a-f0-9]{64}$/;
   const homeButton = '<button class="passSecondary" data-action="home">На главную</button>';
+  const pending = ['Завершаем предыдущую операцию','clock',
+    'Подождите немного. Если вы уже пытались оплатить заказ, не платите повторно и обратитесь в кассу.'];
+  const review = ['Нужно проверить оплату','circle-alert','Не платите повторно. Обратитесь в кассу для проверки заказа.'];
+  const cardReasons = {
+    card_timeout:['Время ожидания карты истекло','Начните новый заказ. Когда на банковском терминале появится сумма, приложите банковскую карту.'],
+    insufficient_funds:['Недостаточно средств','Пополните счёт или используйте другую банковскую карту для нового заказа.'],
+    wrong_pin:['Неверный ПИН-код','Проверьте ПИН-код перед новой оплатой или используйте другую банковскую карту.'],
+    limit:['Превышен лимит карты','Проверьте лимиты в приложении банка или используйте другую банковскую карту.'],
+    expired_card:['Срок действия банковской карты истёк','Для нового заказа используйте другую банковскую карту.'],
+    declined:['Банк отклонил оплату','Используйте другую банковскую карту или обратитесь в свой банк.'],
+    cancelled:['Оплата отменена','Чтобы начать заново, выберите услугу на главном экране.'],
+    not_started:['Оплата не началась','Начните новый заказ. Если проблема повторится, обратитесь в кассу.']
+  };
 
   function send(action, body, timeout=16000) {
     return get('/api/vg/checkout/'+action, {method:'POST', headers:{'Content-Type':'application/json'},
@@ -33,10 +46,17 @@ const kioskPayment = (() => {
     render(session, heading,'<div class="checkoutState">'+icon(glyph)+'<p role="status">'+hint+'</p></div>',button);
   }
 
-  function finish(session, state) {
+  function finish(session, state, reason) {
     clearInterval(session.clock);
     clearTimeout(session.poll);
     session.phase='end';
+    if (state==='cancelled' && session.mode==='acquiring') {
+      const [heading,hint] = typeof reason==='string' && Object.hasOwn(cardReasons,reason)
+        ? cardReasons[reason] : ['Оплата не прошла','Вы можете начать новый заказ или обратиться в кассу.'];
+      notice(session,heading,'circle-x',hint,'<button class="primary" data-action="home">Новый заказ</button>');
+      activity();
+      return;
+    }
     const messages = {
       fulfilled:['Оплата прошла','circle-check',done[session.kind]],
       cancelled:['Оплата отменена','circle-x','Для нового заказа выберите услугу на главном экране.'],
@@ -50,12 +70,13 @@ const kioskPayment = (() => {
       pinpad_unavailable:['Оплата картой недоступна','cloud-off','Банковский терминал не готов. Деньги не списаны. Обратитесь в кассу.'],
       printer_unavailable:['Печать недоступна','printer','Принтер не готов. Деньги не списаны. Обратитесь в кассу.'],
       processing:['Оплата получена','clock','Заказ ещё обрабатывается. Не платите повторно. Если возникнут вопросы, обратитесь в кассу.'],
-      review:['Нужно проверить оплату','circle-alert','Не платите повторно. Обратитесь в кассу для проверки заказа.']
+      payment_pending:pending,
+      review
     };
     const actions = state==='card_expired' || state==='wallet_rejected'
       ? '<div class="orderActions">'+homeButton+'<button class="primary" data-checkout="storage">К выбору суммы</button></div>'
       : homeButton;
-    notice(session, ...(messages[state] || messages.review),actions);
+    notice(session, ...(Object.hasOwn(messages,state) ? messages[state] : review),actions);
     activity();
   }
 
@@ -180,6 +201,7 @@ const kioskPayment = (() => {
       return wait(session);
     }
     session.errors=0;
+    if (state==='payment_pending' && previous==='starting' && session.mode==='acquiring') return finish(session,state);
     if (['pinpad_unavailable','printer_unavailable'].includes(state) && previous==='starting') return finish(session,state);
     if (state==='changed' && previous==='starting' && result.reason==='card_expired') return finish(session,'card_expired');
     if (state==='changed' && previous==='starting' && session.kind==='wallet') {
@@ -211,7 +233,7 @@ const kioskPayment = (() => {
             'Завершите оплату на телефоне. Возврат на главную не отменяет заказ.',homeButton);
         else notice(session,'Оплата получена','clock','Завершаем оформление заказа. Не платите повторно.',homeButton);
       }
-    } else return finish(session,state);
+    } else return finish(session,state,result.reason);
     if (session.phase!=='cancelling') wait(session);
   }
 
@@ -221,6 +243,10 @@ const kioskPayment = (() => {
     if (!scan_id || !['qr','acquiring'].includes(mode)) return {state:'unchanged'};
     const basket={...item,request_id:crypto.randomUUID(),mode,provider};
     const result=await send('preview',{...basket,scan_id},data.pinpad_enabled?35000:16000);
+    if (result.state==='unavailable') {
+      return paymentHold(result.reason) || ['pinpad','card_expired'].includes(result.reason)
+        ? {state:'unavailable',reason:result.reason} : {state:'unavailable'};
+    }
     if (result.state==='unchanged') return {state:'unchanged',basket};
     if (['renewal','rule_change'].includes(result.state) && /^\d{4}-\d{2}-\d{2}$/.test(result.until) && result.offer) {
       return {...result, basket:{...basket,offer:result.offer}};
@@ -267,5 +293,9 @@ const kioskPayment = (() => {
     if (e.target.closest('[data-checkout="cancel"]')) cancel(current);
   });
   document.addEventListener('cancel',e=>{ if (current) e.preventDefault(); },true);
-  return {preview,start,leave,active:()=>!!current,busy:()=>!!current && current.phase!=='end'};
+  function paymentHold(reason) {
+    return reason==='payment_review' ? review : reason==='payment_pending' ? pending : null;
+  }
+
+  return {preview,start,leave,paymentHold,active:()=>!!current,busy:()=>!!current && current.phase!=='end'};
 })();

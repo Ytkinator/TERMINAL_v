@@ -34,7 +34,8 @@ class DriverTests(unittest.TestCase):
         self.driver._card_authorize13.side_effect = self.approve
         self.kernel = Mock()
         self.printer = Mock()
-        self.request = dict(action='purchase', terminal='12345678', minor=150000, printer='test-printer')
+        self.request = dict(action='purchase', terminal='12345678', minor=150000, printer='test-printer',
+                            upos_id=0xFFFFFFFE)
 
     def identify(self, pointer):
         ct.cast(pointer, ct.POINTER(sber.Identity)).contents.terminal = b'12345678'
@@ -43,7 +44,8 @@ class DriverTests(unittest.TestCase):
     def approve(self, track, pointer):
         self.assertIsNone(track)
         reply = ct.cast(pointer, ct.POINTER(sber.Answer13)).contents
-        self.assertEqual(bytes(reply), bytes(sber.Answer13(operation=1, amount=150000, currency=643)))
+        self.assertEqual(bytes(reply), bytes(sber.Answer13(operation=1, amount=150000, currency=643,
+                                                           request_id=self.request['upos_id'])))
         reply.rcode = b'00'
         reply.rrn = REFERENCE.encode()
         reply.card_id = b'sensitive'
@@ -53,11 +55,25 @@ class DriverTests(unittest.TestCase):
     def run_worker(self, **changes):
         return sber.execute(self.driver, self.kernel, {**self.request, **changes}, lambda _: self.printer)
 
+    def bank_answer(self, code, rcode=b'99', **fields):
+        def respond(track, pointer):
+            self.assertIsNone(track)
+            answer = ct.cast(pointer, ct.POINTER(sber.Answer13)).contents
+            self.assertEqual((answer.operation, answer.amount, answer.currency, answer.request_id),
+                             (1, 150000, 643, self.request['upos_id']))
+            answer.error = code
+            answer.rcode = rcode
+            for name, value in fields.items():
+                setattr(answer, name, value)
+            return code
+        self.driver._card_authorize13.side_effect = respond
+
     def test_windows_x86_layout_from_pilot_header(self):
         self.assertEqual(ct.sizeof(sber.Identity), 25)
         a = sber.Answer13
-        self.assertEqual((ct.sizeof(a), a.check.offset, a.error.offset, a.rrn.offset, a.currency.offset),
-                         (464, 31, 67, 252, 265))
+        self.assertEqual((ct.sizeof(a), a.check.offset, a.error.offset, a.request_id.offset,
+                          a.rrn.offset, a.currency.offset, a.entry.offset), (464, 31, 67, 244, 252, 265, 269))
+        self.assertEqual((ct.sizeof(sber.StatusQuery), sber.StatusQuery.request_id.offset), (8, 4))
 
     def test_diagnostics_and_preconditions_never_debit(self):
         self.assertEqual(self.run_worker(action='check', minor=None), {'stage': 'ready'})
@@ -71,7 +87,20 @@ class DriverTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.run_worker(**params)
         self.driver._card_authorize13.assert_not_called()
+        self.driver._GetOperationStatusByRequestId.assert_not_called()
         self.printer.send.assert_not_called()
+
+    def test_reserved_or_invalid_request_id_never_reaches_the_bank(self):
+        bank = device()
+        bank.invoke = Mock()
+        for value in (None, True, 0, -1, 0xFFFFFFFF, 0x100000000, '1', 1.0):
+            with self.subTest(value=value):
+                self.assertEqual(bank.debit(150000, value), ('uncertain', None, None))
+                with self.assertRaises(ValueError):
+                    self.run_worker(upos_id=value)
+        bank.invoke.assert_not_called()
+        self.driver._card_authorize13.assert_not_called()
+        self.driver._GetOperationStatusByRequestId.assert_not_called()
 
     def test_slip_is_private_and_always_released_even_when_printing_fails(self):
         for failure in (False, True):
@@ -80,11 +109,13 @@ class DriverTests(unittest.TestCase):
                 self.printer.send.side_effect = OSError() if failure else None
                 reply = self.run_worker()
                 self.assertEqual(reply, dict(outcome='approved', reference=REFERENCE, minor=150000,
+                                             upos_id=self.request['upos_id'],
                                              stage='completed', slip='failed' if failure else 'queued'))
                 self.printer.send.assert_called_with(b'slip')
                 self.kernel.GlobalFree.assert_called_with(42)
         self.assertEqual(self.kernel.GlobalFree.call_count, 2)
         self.assertEqual(self.driver._card_authorize13.call_count, 2)
+        self.driver._GetOperationStatusByRequestId.assert_not_called()
 
     def test_only_matching_success_or_definite_refusal_is_final(self):
         good = dict(operation=1, amount=150000, currency=643, rcode=b'00', rrn=REFERENCE.encode())
@@ -99,6 +130,113 @@ class DriverTests(unittest.TestCase):
         for code, rcode in [(2000, b'99'), (4405, b'05'), (4451, b'51')]:
             self.assertEqual(decision(code, rcode=rcode, error=code, rrn=b''), ('declined', None))
 
+    def test_timeout_checks_only_the_original_request_and_only_4311_confirms_no_debit(self):
+        self.bank_answer(2002)
+        lookup = self.driver._GetOperationStatusByRequestId
+        for status in (4311, 0, 4316, 2004, 99, 4338, 12):
+            with self.subTest(status=status):
+                self.driver.reset_mock()
+                def check_request(pointer, result):
+                    self.driver._card_authorize13.assert_called_once()
+                    query = ct.cast(pointer, ct.POINTER(sber.StatusQuery)).contents
+                    self.assertEqual((query.size, query.request_id), (8, self.request['upos_id']))
+                    self.assertIsNone(result)
+                    return status
+                lookup.side_effect = check_request
+                reply = self.run_worker()
+                expected = dict(stage='completed', minor=150000, upos_id=self.request['upos_id'],
+                                outcome='uncertain', reference=None, slip='none')
+                if status == 4311:
+                    expected.update(outcome='declined', reason='card_timeout')
+                elif status in (0, 4316):
+                    expected.update(reason='review')
+                self.assertEqual(reply, expected)
+                self.driver._card_authorize13.assert_called_once()
+                lookup.assert_called_once()
+        self.printer.send.assert_not_called()
+
+    def test_status_not_found_cannot_override_contradictory_payment_evidence(self):
+        self.driver._GetOperationStatusByRequestId.return_value = 4311
+        for fields in [dict(card_id=b'synthetic'), dict(entry=b'E'), dict(card_hash=b'synthetic'),
+                       dict(aid=b'synthetic'), dict(rrn=REFERENCE.encode()),
+                       dict(auth_code=b'test'), dict(rcode=b'00'), dict(rcode=b''), dict(request_id=1),
+                       dict(operation=3), dict(amount=10), dict(currency=840), dict(error=2004)]:
+            with self.subTest(fields=fields):
+                self.driver.reset_mock()
+                self.bank_answer(2002, **fields)
+                reply = self.run_worker()
+                self.assertEqual(reply['outcome'], 'uncertain')
+                self.assertEqual(reply['upos_id'], fields.get('request_id', self.request['upos_id']))
+                self.driver._card_authorize13.assert_called_once()
+                self.driver._GetOperationStatusByRequestId.assert_not_called()
+
+    def test_interrupted_status_lookup_releases_the_slip_without_retrying_purchase(self):
+        self.bank_answer(2002, check=42)
+        self.kernel.GlobalSize.return_value = 0
+        self.driver._GetOperationStatusByRequestId.side_effect = OSError('lookup failed')
+        with self.assertRaises(OSError):
+            self.run_worker()
+        self.kernel.GlobalFree.assert_called_once_with(42)
+        self.printer.close.assert_called_once_with(self.printer.handle)
+        self.driver._card_authorize13.assert_called_once()
+        self.driver._GetOperationStatusByRequestId.assert_called_once()
+
+    def test_transport_failures_duplicates_and_conflicting_replies_cannot_decline(self):
+        for code, fields in [(2004, {}), (4338, {}), (12, {}), (99, {}), (4316, {}), (4311, {}),
+                             (4494, dict(rcode=b'94')), (4451, dict(rcode=b'05')), (2000, dict(rcode=b'51')),
+                             (2000, dict(rrn=REFERENCE.encode())), (4451, dict(rcode=b'51', auth_code=b'test')),
+                             (0, dict(rcode=b'00', rrn=REFERENCE.encode(), request_id=1))]:
+            with self.subTest(code=code, fields=fields):
+                self.bank_answer(code, **fields)
+                reply = self.run_worker()
+                self.assertEqual((reply['outcome'], reply['reference']), ('uncertain', None))
+        self.driver._GetOperationStatusByRequestId.assert_not_called()
+
+    def test_definite_refusals_return_only_safe_reasons(self):
+        for code, rcode, reason in [(2000, b'99', 'cancelled'), (4117, b'', 'cancelled'),
+                                    (4134, b'99', 'not_started'), (4334, b'99', 'card_timeout'),
+                                    (4405, b'05', 'declined'), (4451, b'51', 'insufficient_funds'),
+                                    (4454, b'54', 'expired_card'), (4455, b'55', 'wrong_pin'),
+                                    (4461, b'61', 'limit'), (4465, b'65', 'limit')]:
+            with self.subTest(code=code):
+                self.bank_answer(code, rcode, error_text=b'sensitive')
+                self.assertEqual(self.run_worker(), dict(stage='completed', minor=150000, outcome='declined',
+                                                        reference=None, reason=reason, slip='none',
+                                                        upos_id=self.request['upos_id']))
+        self.driver._GetOperationStatusByRequestId.assert_not_called()
+
+    def test_only_preflight_failures_are_reported_as_not_started(self):
+        bank = device()
+        with patch.object(bank, 'invoke') as invoke, redirect_stdout(io.StringIO()):
+            for stage in ('runtime', 'busy', 'driver', 'pinpad', 'identity', 'printer'):
+                invoke.return_value = dict(stage=stage)
+                self.assertEqual(bank.debit(10, 1), ('declined', None, 'not_started'))
+            for stage in ('worker', 'ready', 'unknown'):
+                invoke.return_value = dict(stage=stage)
+                self.assertEqual(bank.debit(10, 1), ('uncertain', None, None))
+
+    def test_worker_must_confirm_the_same_id_and_amount_and_return_a_known_reason(self):
+        bank = device()
+        completed = dict(stage='completed', outcome='declined', minor=10, upos_id=1, reference=None,
+                         reason='insufficient_funds')
+        with patch.object(bank, 'invoke') as invoke:
+            for changes, expected in [
+                ({}, ('declined', None, 'insufficient_funds')),
+                (dict(reason='sensitive'), ('declined', None, 'declined')),
+                (dict(outcome='approved', reference=REFERENCE), ('approved', REFERENCE, None)),
+                (dict(outcome='uncertain'), ('uncertain', None, None)),
+                (dict(outcome='uncertain', reason='review'), ('uncertain', None, 'review')),
+                (dict(reference=REFERENCE), ('uncertain', None, None)),
+                (dict(minor=11), ('uncertain', None, None)),
+                (dict(upos_id=True), ('uncertain', None, None)),
+                (dict(upos_id=2), ('uncertain', None, None)),
+                (dict(upos_id=None), ('uncertain', None, None)),
+            ]:
+                with self.subTest(changes=changes):
+                    invoke.return_value = {**completed, **changes}
+                    self.assertEqual(bank.debit(10, 1), expected)
+                    invoke.assert_called_with('purchase', 10, 1)
+
     @patch('sber_upos.subprocess.run')
     def test_worker_boundary(self, run):
         bank = device()
@@ -111,12 +249,13 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(kw['cwd'], bank.directory)
             self.assertEqual(json.loads(kw['input'])['action'], 'check')
             self.assertIsNone(json.loads(kw['input'])['minor'])
-        run.return_value.stdout = b'{"stage":"completed","outcome":"approved","minor":10,"reference":"invalid"}'
-        self.assertEqual(bank.debit(10), ('uncertain', None))
+        run.return_value.stdout = b'{"stage":"completed","outcome":"approved","minor":10,"upos_id":23,"reference":"invalid"}'
+        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None))
+        self.assertEqual(json.loads(run.call_args.kwargs['input'])['upos_id'], 23)
         run.return_value.stdout = b'not-json'
-        self.assertEqual(bank.debit(10), ('uncertain', None))
-        run.side_effect = subprocess.TimeoutExpired('worker', 125)
-        self.assertEqual(bank.debit(10), ('uncertain', None))
+        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None))
+        run.side_effect = subprocess.TimeoutExpired('worker', 155)
+        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None))
         self.assertEqual(run.call_count, 4)
 
     def test_cli_selects_only_the_requested_diagnostic(self):
@@ -171,12 +310,14 @@ class CheckoutTests(unittest.TestCase):
         token = service.remember(self.data['card_number'])
         self.assertEqual(service.request('preview', dict(self.data, scan_id=token)), {'state': 'unchanged'})
 
-    def worker(self, action, minor):
+    def worker(self, action, minor, upos_id):
         self.assertEqual((action, minor), ('purchase', 150000))
+        self.assertIs(type(upos_id), int)
+        self.assertTrue(1 <= upos_id <= 0xFFFFFFFE)
         with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute('SELECT outcome,reported,checkout_id,amount FROM operations').fetchone()
-            self.assertEqual(row, ('uncertain', 0, 45, 1500))
-        return dict(stage='completed', minor=minor, outcome='approved', reference=REFERENCE)
+            row = db.execute('SELECT outcome,reported,checkout_id,amount,upos_id FROM operations').fetchone()
+            self.assertEqual(row, ('uncertain', 0, 45, 1500, upos_id))
+        return dict(stage='completed', minor=minor, upos_id=upos_id, outcome='approved', reference=REFERENCE)
 
     def test_tickets_without_scan_match_one_approved_payment(self):
         service = self.bridge()
@@ -268,8 +409,8 @@ class CheckoutTests(unittest.TestCase):
                 self.data['request_id'] = str(uuid4())
                 self.quote.update(state='ready')
                 self.bank.invoke.reset_mock()
-                self.bank.invoke.side_effect = lambda action, minor: dict(
-                    stage='completed', minor=minor, outcome=outcome,
+                self.bank.invoke.side_effect = lambda action, minor, upos_id: dict(
+                    stage='completed', minor=minor, upos_id=upos_id, outcome=outcome,
                     reference=REFERENCE if outcome == 'approved' else None)
                 service = self.bridge()
                 self.assertIsNone(service.retry_saved())
@@ -347,7 +488,7 @@ class CheckoutTests(unittest.TestCase):
         restarted = self.bridge()
         scan = restarted.remember(self.data['card_number'])
         self.assertEqual(restarted.request('preview', dict(self.data, scan_id=scan))['state'], 'unavailable')
-        self.assertEqual(restarted.request('start', self.data)['state'], 'review')
+        self.assertEqual(restarted.request('start', self.data)['state'], 'payment_pending')
         self.bank.invoke.assert_called_once()
 
     def test_mismatched_crm_acknowledgement_is_not_marked_reported(self):
@@ -372,5 +513,5 @@ class CheckoutTests(unittest.TestCase):
         service = self.bridge()
         scan = service.remember(self.data['card_number'])
         self.assertEqual(service.request('preview', dict(self.data, scan_id=scan))['state'], 'unavailable')
-        self.assertEqual(service.request('start', self.data)['state'], 'review')
+        self.assertEqual(service.request('start', self.data)['state'], 'payment_pending')
         self.bank.invoke.assert_not_called()

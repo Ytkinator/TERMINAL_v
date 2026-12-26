@@ -16,6 +16,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     let provider='tinkoff', mode='qr', state, order, remaining=179;
     let change=false, renew=false, refused=false, walletError=null, card='000AB123';
     let configured=false, deviceOffline=false, previewId, partial=false, printError=false;
+    let previewReason, bankReply, polls=0;
     const entry=data=>({data,stale:false,updated:Date.parse(date+'T12:00Z')/1000});
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
     const catalog_config={buttons:[{type:'skipass_topups',title:'Скипасс',
@@ -45,6 +46,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       }
       if(file==='/api/vg/checkout/preview' && configured) {
         previewId=req.postDataJSON().request_id;
+        if(previewReason) return route.fulfill({json:{state:'unavailable',reason:previewReason}});
         if(deviceOffline) return route.fulfill({json:{state:'unavailable',reason:'pinpad'}});
         return route.fulfill({json:{state:'unchanged'}});
       }
@@ -61,6 +63,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         const data=req.postDataJSON();
         starts.push(data);
         if(configured && data.mode==='acquiring') {
+          if (bankReply) return route.fulfill({json:bankReply});
           if (['rent','tickets'].includes(data.kind)) {
             if (deviceOffline) return route.fulfill({json:{state:'pinpad_unavailable'}});
             const delivery=data.kind==='rent'?[{title:'Прокат № 15',code:'rent_order:RNT-'+'A'.repeat(20)}]:
@@ -78,6 +81,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         return route.fulfill({json:{...order,state,...(mode==='qr'?{url}:{})}});
       }
       if(file==='/api/vg/checkout/status'){
+        polls++;
         const request=req.postDataJSON();
         if (request.request_id!==starts.at(-1).request_id) errors.push('wrong id');
         if (request.cancel && state==='ready') {cancels.push(request.request_id); state='cancelled';}
@@ -390,6 +394,62 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     await tap('[data-checkout=codes]');
     await code.waitFor();
     await tap('dialog [data-action=home]');
+    const pendingTitle='Завершаем предыдущую операцию';
+    const blockedTitle='Нужно проверить оплату';
+    const badReason='<img id="unsafe-reason" src="x">';
+    for (const [reason,title] of [['payment_review',blockedTitle],['payment_pending',pendingTitle],
+                                  [badReason,'Не удалось проверить скипасс']]) {
+      previewReason=reason;
+      const count=starts.length;
+      await tap('[data-action=pass]');
+      await tap('[data-pass=select]');
+      await page.getByText(title,{exact:true}).waitFor();
+      const text=await page.innerText('dialog');
+      if (reason!==badReason) {
+        assert.match(text,/не платите повторно/i);
+        assert.match(text,/кассу/);
+        assert.doesNotMatch(text,/Деньги не списаны|Банковский терминал/);
+      }
+      assert.equal(await page.locator('#unsafe-reason,[data-pass=pay]').count(),0);
+      assert.equal(starts.length,count);
+      assert(await fits());
+      await tap('[data-pass=back]');
+      await tap('#back');
+    }
+    previewReason=null;
+    for (const [reason,title] of [
+      ['payment_pending',pendingTitle],['card_timeout','Время ожидания карты истекло'],
+      ['insufficient_funds','Недостаточно средств'],['wrong_pin','Неверный ПИН-код'],
+      ['limit','Превышен лимит карты'],['expired_card','Срок действия банковской карты истёк'],
+      ['declined','Банк отклонил оплату'],['cancelled','Оплата отменена'],['not_started','Оплата не началась'],
+      [undefined,'Оплата не прошла'],['__proto__','Оплата не прошла'],[badReason,'Оплата не прошла']
+    ]) {
+      const held=reason==='payment_pending';
+      bankReply=held?{state:'payment_pending'}:{state:'cancelled',reason,mode,provider,amount:1200,reference:130};
+      const count=starts.length, beforePoll=polls;
+      await tap('[data-action=pass]');
+      await tap('[data-pass=select]');
+      await tap('[data-pass=pay]');
+      await page.getByText(title,{exact:true}).waitFor();
+      const text=await page.innerText('dialog');
+      if (held) {
+        assert.match(text,/не платите повторно/i);
+        assert.doesNotMatch(text,/Деньги не списаны|Банковский терминал|Новый заказ/);
+      } else {
+        assert.match(text,/Новый заказ/);
+        assert.doesNotMatch(text,/Нужно проверить оплату|не платите повторно/i);
+      }
+      assert.equal(await page.locator('#unsafe-reason,[data-pass=pay],[data-checkout=cancel]').count(),0);
+      assert(!text.includes(card) && !text.includes('unsafe-reason'));
+      assert(await fits());
+      await page.clock.fastForward(5000);
+      await tap('dialog [data-action=home]');
+      await page.locator('#home').waitFor();
+      assert.equal(starts.length,count+1);
+      assert.notEqual(starts.at(-1).request_id,starts.at(-2).request_id);
+      assert.equal(polls,beforePoll);
+    }
+    bankReply=null;
     deviceOffline=true;
     await tap('[data-action=tickets]');
     await tap('[data-trip=more]');

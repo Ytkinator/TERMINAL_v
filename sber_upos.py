@@ -18,6 +18,18 @@ UNKNOWN = ('uncertain', None)
 NO_DEBIT = ('declined', None)
 RRN = re.compile(r'(?!0{12})[0-9]{12}')
 TID = re.compile(r'(?!0{8})[0-9]{8}')
+# Explicit purchase refusals from UPOS errors.h. Do not infer a refusal
+# from ranges: e.g. duplicate, MAC, late response and reversal are different.
+HOST_REFUSALS = {
+    4404, 4405, 4407, 4408, 4409, 4410, 4411, 4412, 4413, 4414, 4433, 4438, 4441, 4443,
+    4450, 4451, 4452, 4454, 4455, 4457, 4458, 4461, 4462, 4465, 4475, 4478, 4482, 4493,
+}
+LOCAL_REFUSALS = {2000, 2008, 4106, 4107, 4117, 4132, 4134, 4148, 4150, 4151, 4334}
+REASONS = {
+    2000: 'cancelled', 2002: 'card_timeout', 4117: 'cancelled', 4134: 'not_started',
+    4106: 'wrong_pin', 4150: 'limit', 4151: 'expired_card', 4334: 'card_timeout',
+    4451: 'insufficient_funds', 4454: 'expired_card', 4455: 'wrong_pin', 4461: 'limit', 4465: 'limit',
+}
 
 
 class SberPinpad:
@@ -52,22 +64,24 @@ class SberPinpad:
             raise ValueError('Set SBER_SLIP_PRINTER to the local slip printer')
         return device
 
-    def invoke(self, action, minor=None):
+    def invoke(self, action, minor=None, upos_id=None):
         # Do not pass .env, CRM credentials, card data or identifiers on the command line.
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PROGRAMDATA', 'LOCALAPPDATA', 'USERPROFILE', 'APPDATA'}}
-        request = dict(action=action, terminal=self.terminal, printer=self.printer, minor=minor)
+        request = dict(action=action, terminal=self.terminal, printer=self.printer, minor=minor, upos_id=upos_id)
         try:
             process = subprocess.run(
                 [str(self.python), '-I', '-B', '-S', str(Path(__file__).resolve())],
                 cwd=self.directory, env=env, input=json.dumps(request).encode('ascii'),
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
-                timeout=20 if action == 'check' else 125)
+                timeout=20 if action == 'check' else 155)
             if len(process.stdout) <= 512:
                 result = json.loads(process.stdout)
                 if isinstance(result, dict):
                     return result
+        except FileNotFoundError:
+            return {'stage': 'runtime'}
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         # A terminated process says nothing about the bank's actual decision.
@@ -80,24 +94,29 @@ class SberPinpad:
             stage = 'worker'
         return {'connected': stage in ('ready', 'printer'), 'printer_ready': stage == 'ready', 'stage': stage}
 
-    def debit(self, minor):
-        if type(minor) is not int or not 1 <= minor <= MAX_MINOR:
-            return UNKNOWN
-        reply = self.invoke('purchase', minor)
+    def debit(self, minor, upos_id):
+        if (type(minor) is not int or not 1 <= minor <= MAX_MINOR or
+                type(upos_id) is not int or not 1 <= upos_id <= 0xfffffffe):
+            return (*UNKNOWN, None)
+        reply = self.invoke('purchase', minor, upos_id)
         if reply.get('stage') in ('runtime', 'busy', 'driver', 'pinpad', 'identity', 'printer'):
             # The worker only emits these stages before entering card_authorize13.
             print('[UPOS] Purchase not started:', reply['stage'], flush=True)
-            return NO_DEBIT
-        if reply.get('stage') != 'completed' or reply.get('minor') != minor:
-            return UNKNOWN
+            return (*NO_DEBIT, 'not_started')
+        if (reply.get('stage') != 'completed' or type(reply.get('minor')) is not int or reply['minor'] != minor
+                or type(reply.get('upos_id')) is not int or reply['upos_id'] != upos_id):
+            return (*UNKNOWN, None)
         if reply.get('slip') == 'failed':
             print('[UPOS] Slip printing failed. Check the printer and reconcile the slip.', flush=True)
         reference = reply.get('reference')
         if reply.get('outcome') == 'approved' and isinstance(reference, str) and RRN.fullmatch(reference):
-            return 'approved', reference
+            return 'approved', reference, None
         if reply.get('outcome') == 'declined' and reference is None:
-            return NO_DEBIT
-        return UNKNOWN
+            reason = reply.get('reason')
+            return (*NO_DEBIT, reason if reason in REASONS.values() else 'declined')
+        if reply.get('outcome') == 'uncertain' and reference is None and reply.get('reason') == 'review':
+            return (*UNKNOWN, 'review')
+        return (*UNKNOWN, None)
 
 
 # pilot_nt.h + paramsln.h, #pragma pack(1), Windows x86 cdecl.
@@ -121,18 +140,32 @@ class Identity(ct.Structure):
     _fields_ = [('terminal', ct.c_char * 9), ('merchant', ct.c_char * 16)]
 
 
-def decision(code, answer, minor):
+class StatusQuery(ct.Structure):
+    _fields_ = [('size', ct.c_uint32), ('request_id', ct.c_uint32)]
+
+
+def card_wait_timeout(code, answer):
+    return (code == answer.error == 2002 and answer.rcode == b'99' and not answer.rrn and not answer.auth_code
+            and not answer.card_id and not answer.card_hash and not answer.aid and answer.entry == b'\0')
+
+
+def decision(code, answer, minor, status=None):
     if (answer.operation, answer.amount, answer.currency, answer.error) != (PURCHASE, minor, RUB, code):
         return UNKNOWN
     if code == 0 and answer.rcode == b'00':
         ref = answer.rrn.decode('ascii', 'replace')
         return ('approved', ref) if RRN.fullmatch(ref) else UNKNOWN
-    # errors.h ERR_CANCEL and explicit matching host refusals only. In particular
-    # timeouts, reversal errors and duplicate transactions are never refusals.
-    if code == 2000 and answer.rcode in (b'', b'99') and not answer.rrn:
+    if answer.auth_code:
+        return UNKNOWN
+    if code in LOCAL_REFUSALS and answer.rcode in (b'', b'99') and not answer.rrn:
         return NO_DEBIT
-    if code in (4405, 4451, 4454, 4455, 4457, 4458, 4461, 4462, 4465, 4475) and (
+    if code in HOST_REFUSALS and (
             answer.rcode == str(code - 4400).encode('ascii').zfill(2)):
+        return NO_DEBIT
+    # ERR_TIMEOUT (completed command) is different from 2004 / a missing reply.
+    # Only a synchronous check in this same worker, on this same device, can
+    # corroborate it. A later shift may simply have no record of the operation.
+    if card_wait_timeout(code, answer) and status == 4311:
         return NO_DEBIT
     return UNKNOWN
 
@@ -193,6 +226,7 @@ def execute(driver, kernel, request, printer_factory=SlipPrinter):
     test = function(driver, '_TestPinpad', ct.c_int)
     identify = function(driver, '_GetMerchantIdTerminalId', ct.c_int, ct.POINTER(Identity))
     buy = function(driver, '_card_authorize13', ct.c_int, ct.c_void_p, ct.POINTER(Answer13))
+    lookup = function(driver, '_GetOperationStatusByRequestId', ct.c_int, ct.POINTER(StatusQuery), ct.c_void_p)
     identity = Identity()
     if test() != 0:
         return {'stage': 'pinpad'}
@@ -206,15 +240,30 @@ def execute(driver, kernel, request, printer_factory=SlipPrinter):
         if request['action'] == 'check':
             return {'stage': 'ready'}
         minor = request['minor']
-        if request['action'] != 'purchase' or type(minor) is not int or not 1 <= minor <= MAX_MINOR:
+        upos_id = request.get('upos_id')
+        if (request['action'] != 'purchase' or type(minor) is not int or not 1 <= minor <= MAX_MINOR
+                or type(upos_id) is not int or not 1 <= upos_id <= 0xfffffffe):
             raise ValueError()
-        answer = Answer13(operation=PURCHASE, amount=minor, currency=RUB)
+        answer = Answer13(operation=PURCHASE, amount=minor, currency=RUB, request_id=upos_id)
         try:
             code = buy(None, ct.byref(answer))
-            outcome, reference = decision(code, answer, minor)
+            status = None
+            if (answer.request_id == upos_id and card_wait_timeout(code, answer)
+                    and (answer.operation, answer.amount, answer.currency) == (PURCHASE, minor, RUB)):
+                query = StatusQuery(ct.sizeof(StatusQuery), upos_id)
+                status = lookup(ct.byref(query), None)
+            outcome, reference = decision(code, answer, minor, status) if answer.request_id == upos_id else UNKNOWN
         finally:
             slip = print_slip(answer.check, printer, kernel)
-        return dict(stage='completed', outcome=outcome, reference=reference, minor=minor, slip=slip)
+        result = dict(stage='completed', outcome=outcome, reference=reference, minor=minor, slip=slip,
+                      upos_id=answer.request_id)
+        if outcome == 'declined':
+            result['reason'] = REASONS.get(code, 'declined')
+        elif outcome == 'uncertain' and status in (0, 4316):
+            # Status answered for this exact timeout. Found or pending reversal
+            # is not a decision. A transport/identity error can never opt in.
+            result['reason'] = 'review'
+        return result
     finally:
         printer.close(printer.handle)
 
