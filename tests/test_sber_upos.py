@@ -117,6 +117,21 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(self.driver._card_authorize13.call_count, 2)
         self.driver._GetOperationStatusByRequestId.assert_not_called()
 
+    def test_single_zero_needs_all_other_approval_fields(self):
+        for fields in (dict(), dict(operation=2), dict(amount=1), dict(currency=840),
+                       dict(request_id=1), dict(rrn=b''), dict(rrn=b'000000000000'),
+                       dict(rrn=b'1234'), dict(rrn=b'12345678901X')):
+            with self.subTest(fields=fields):
+                self.bank_answer(0, b'0', **{'rrn': REFERENCE.encode(), **fields})
+                result = self.run_worker()
+                expected = ('uncertain', None) if fields else ('approved', REFERENCE)
+                self.assertEqual((result['outcome'], result['reference']), expected)
+        for rc in (b'', b' 0', b'0 ', b'000', b'0X', b'99'):
+            with self.subTest(rc=rc):
+                self.bank_answer(0, rc, rrn=REFERENCE.encode())
+                self.assertEqual(self.run_worker()['outcome'], 'uncertain')
+        self.driver._GetOperationStatusByRequestId.assert_not_called()
+
     def test_only_matching_success_or_definite_refusal_is_final(self):
         good = dict(operation=1, amount=150000, currency=643, rcode=b'00', rrn=REFERENCE.encode())
         def decision(code=0, **changes):
@@ -124,6 +139,7 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(decision(), ('approved', REFERENCE))
         for params in [dict(operation=3), dict(amount=149999), dict(currency=840), dict(error=4451),
                        dict(rcode=b'99'), dict(rrn=b'000000000000'), dict(rrn=b'1234'), dict(rrn=b'12345678900X'),
+                       dict(rcode=b'0', error=1), dict(rcode=b'0', code=1), dict(rcode=b'0', code=4451, error=4451),
                        dict(code=2002, error=2002, rcode=b'99'), dict(code=4494, error=4494, rcode=b'94'),
                        dict(code=4451, error=4405, rcode=b'51'), dict(code=4451, error=4451, rcode=b'00')]:
             self.assertEqual(decision(**params), ('uncertain', None))
@@ -335,6 +351,32 @@ class CheckoutTests(unittest.TestCase):
             self.assertEqual(service.request('start', data)['delivery'], self.quote['delivery'])
         self.assertEqual(service.request('status', dict(request_id=str(uuid4())))['state'], 'review')
         self.bank.invoke.assert_called_once()
+
+    def test_rental_single_zero_retries_report_only_after_lost_response(self):
+        def purchase(action, minor, upos_id):
+            self.assertEqual((action, minor), ('purchase', 860000))
+            answer = sber.Answer13(operation=1, amount=minor, currency=643, request_id=upos_id,
+                                   rcode=b'0', rrn=REFERENCE.encode())
+            outcome, reference = sber.decision(0, answer, minor)
+            return dict(stage='completed', outcome=outcome, reference=reference, minor=minor, upos_id=upos_id)
+
+        self.bank.invoke.side_effect = purchase
+        self.quote.update(amount=8600, delivery=[dict(title='Прокат', code='rent_order:RNT-'+'A'*20)])
+        data = dict(mode='acquiring', kind='rent', request_id=str(uuid4()), amount=8600,
+                    provider=None, pickup_date='2026-12-27', duration_minutes=120, name='Тест', phone='+79000000000',
+                    selection=[dict(kind='kit', id=3, quantity=2)])
+        self.failure = True
+        self.assertEqual(self.bridge().request('start', data)['state'], 'unavailable')
+        self.failure = False
+        service = self.bridge()
+        self.assertEqual(service.request('status', {'request_id': data['request_id']})['state'], 'fulfilled')
+        self.assertEqual(service.request('start', data)['delivery'], self.quote['delivery'])
+        self.bank.invoke.assert_called_once()
+        self.assertEqual(self.reports, [dict(request_id=data['request_id'], outcome='approved',
+                                             reference=REFERENCE)] * 2)
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT outcome,reference,reported FROM operations').fetchall(),
+                             [('approved', REFERENCE, 1)])
 
     def test_rent_without_scan_requires_contact_does_not_store_or_return_it(self):
         service = self.bridge()

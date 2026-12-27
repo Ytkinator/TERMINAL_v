@@ -152,7 +152,9 @@ def card_wait_timeout(code, answer):
 def decision(code, answer, minor, status=None):
     if (answer.operation, answer.amount, answer.currency, answer.error) != (PURCHASE, minor, RUB, code):
         return UNKNOWN
-    if code == 0 and answer.rcode == b'00':
+    # pilot_nt may return the ASCII string "0" instead of the SDK's "00".
+    # Keep an exact allowlist: an empty or malformed RCode is never success.
+    if code == 0 and answer.rcode in (b'0', b'00'):
         ref = answer.rrn.decode('ascii', 'replace')
         return ('approved', ref) if RRN.fullmatch(ref) else UNKNOWN
     if answer.auth_code:
