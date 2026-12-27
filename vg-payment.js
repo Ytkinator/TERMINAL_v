@@ -126,6 +126,12 @@ const kioskPayment = (() => {
   function offerPrint(session) {
     session.phase='end';
     const rent=session.kind==='rent';
+    if (!session.pages) {
+      notice(session,'Оплата прошла','circle-check',done[session.kind]+' На бумаге будут данные покупки и ссылка на чек.',
+        '<button class="primary" data-checkout="print">'+icon('printer')+'Распечатать QR-код чека</button>'+homeButton);
+      activity();
+      return;
+    }
     notice(session,'Оплата прошла','circle-check',
       (rent?'Заказ на прокат оформлен.':'Билеты готовы.')+' Можно забрать бумажную копию или открыть заказ на телефоне.',
       '<button class="primary" data-checkout="print">'+icon('printer')+(rent?'Распечатать талон':'Распечатать билеты')+'</button>'+homeButton);
@@ -140,17 +146,25 @@ const kioskPayment = (() => {
     clearTimeout(session.poll);
     activity();
     const rent=session.kind==='rent', single=session.pages===1;
-    const what=rent?'талон проката':single?'билет':'билеты';
+    const what=!session.pages?'данные покупки':rent?'талон проката':single?'билет':'билеты';
     notice(session,'Печатаем '+what,'printer','Оплата прошла. Дождитесь окончания печати.');
     const result=await send('print',{request_id:session.id},90000);
     if (current!==session) return;
     session.phase='end';
-    const ok=result.print_state==='queued' && result.sent===session.pages;
+    const ok=result.print_state==='queued' && result.sent===session.pages+Number(session.purchase);
+    const receiptHint=result.receipt_pending
+      ? 'Чек формируется. Сканируйте QR-код на листке «Данные покупки». Страница обновится автоматически.'
+      : 'Откройте чек по QR-коду на листке «Данные покупки».';
+    if (!session.pages) {
+      notice(session,ok?'Заберите данные покупки':'Проверьте печать',ok?'printer':'circle-alert',
+        done[session.kind]+' '+(ok?receiptHint:'Не платите повторно. Если бумага не вышла, обратитесь в кассу с номером заказа.'),homeButton);
+      activity();
+      return;
+    }
     const hint=ok ? (rent?'Покажите QR-код на талоне сотруднику проката.':
       single?'Для прохода поднесите код билета к сканеру турникета.':'Заберите все билеты. Всего — '+session.pages+'. Для прохода используйте код каждого билета.')+
-      ' Если бумага не вышла, обратитесь в кассу.' :
-      'Заказ оплачен. Не платите повторно. Если принтер не выдал '+(rent?'талон':single?'билет':'все билеты')+
-      ', обратитесь в кассу с номером заказа.'+(session.mode==='qr'?' Заказ доступен на телефоне.':'');
+      (session.purchase?' '+receiptHint:' Если бумага не вышла, обратитесь в кассу.') :
+      'Заказ оплачен. Не платите повторно. Если вы получили не все документы, обратитесь в кассу с номером заказа.'+(session.mode==='qr'?' Заказ доступен на телефоне.':'');
     const fallback=session.codes?'<button class="'+(ok?'passSecondary':'primary')+'" data-checkout="codes">'+
       icon('qr-code')+(rent?'Показать код выдачи':'Показать билеты')+'</button>':'';
     notice(session,ok?'Заберите '+what:'Проверьте печать',ok?'printer':'circle-alert',hint,
@@ -213,12 +227,16 @@ const kioskPayment = (() => {
         (session.ref && session.ref!==result.reference)) return finish(session,'review');
     session.ref=result.reference;
     session.phase=state;
+    session.purchase=result.purchase_print===true && result.print_available===true;
     if (state==='ready') {
       if (session.mode!=='qr' || !link.test(result.url) || !Number.isInteger(result.remaining))
         return finish(session,'review');
       if (previous!=='ready') {
         try { showCode(session,result); } catch { return cancel(session); }
       }
+    } else if (state==='fulfilled' && session.purchase && !session.pages) {
+      clearInterval(session.clock);
+      return session.mode==='acquiring'?printOrder(session):offerPrint(session);
     } else if (state==='fulfilled' && session.count) {
       return deliver(session,result.delivery,result.print_available===true);
     } else if (state==='fulfilled' && session.pages && session.mode==='qr' && result.print_available===true) {

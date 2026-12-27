@@ -228,16 +228,22 @@ class Checkout:
                                  (data['request_id'], result['amount'], result['reference'])).fetchone()
                 if row and row[0]:
                     clean['reason'] = row[0]
+        if (result['state'] == 'fulfilled' and result.get('purchase_print') is True and self.printer
+                and ((result.get('mode') == 'acquiring' and getattr(self.bank, 'processor', None) == 'sber')
+                     or (result.get('mode') == 'qr' and result.get('provider') == 'tinkoff'))):
+            clean['purchase_print'] = True
+            if action == 'status' and data.get('print_delivery') is True:
+                clean['purchase'] = result.get('purchase')
         if (action == 'status' and data.get('print_delivery') is True and result['state'] == 'fulfilled'
-                and result.get('mode') == 'qr' and result.get('provider') == 'tinkoff'):
+                and result.get('mode') == 'qr' and result.get('provider') == 'tinkoff' and 'delivery' in result):
             # Only the internal print lookup may receive the phone order's QR credentials.
             clean['delivery'] = result.get('delivery')
         if (result['state'] == 'fulfilled' and result.get('mode') == 'acquiring'
-                and result.get('provider') is None and 'delivery' in result):
+                and result.get('provider') is None and ('delivery' in result or 'purchase' in clean)):
             # Only the local machine with the matching approved debit may present credentials.
-            rows = result['delivery']
+            rows = result.get('delivery', [])
             if (getattr(self.bank, 'processor', None) != 'sber' or type(result.get('reference')) is not int
-                    or not isinstance(rows, list) or not 1 <= len(rows) <= 50):
+                    or not isinstance(rows, list) or len(rows) > 50 or (not rows and 'delivery' in result)):
                 return {'state': 'review'}
             with closing(sqlite3.connect(self.journal)) as db:
                 if not db.execute("SELECT 1 FROM operations WHERE request=? AND processor='sber' AND outcome='approved' "
@@ -280,8 +286,8 @@ class Checkout:
                 if not self.printer or set(data) != {'request_id'}:
                     return {'print_state': 'unavailable'}
                 request = data['request_id']
-                return self.printer.print_order(request, lambda mode: self.remote('status',
-                    {'request_id': request, **({'print_delivery': True} if mode == 'qr' else {})}))
+                return self.printer.print_order(request, lambda mode, purchase: self.remote('status',
+                    {'request_id': request, **({'print_delivery': True} if mode == 'qr' or purchase else {})}))
             if action == 'status' and set(data) <= {'request_id', 'cancel'}:
                 if self.bank:
                     result = self.reconcile(data['request_id'])

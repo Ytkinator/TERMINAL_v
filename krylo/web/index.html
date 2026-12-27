@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Горнолыжная школа Крыловых</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/home.css">
+  <link rel="stylesheet" href="/booking.css">
+  <script defer src="/qrcode.min.js"></script>
+  <script defer src="/home.js"></script>
+  <script defer src="/booking.js"></script>
+</head>
+<body>
+  <header><img src="/logo-color.png" alt="Горнолыжная школа Крыловых" width="824" height="171"></header>
+  <main>
+    <img class="school" src="/school.jpg" alt="" fetchpriority="high">
+    <nav aria-label="Услуги школы">
+      <button type="button" data-kind="individual"><img src="/individual.jpg" alt=""><span>Индивидуальные занятия</span></button>
+      <button type="button" data-kind="group"><img src="/groups.jpg" alt=""><span>Группы</span></button>
+      <button type="button"><img src="/passes.jpg" alt=""><span>Абонементы</span></button>
+      <button type="button"><img src="/gifts.jpg" alt=""><span>Сертификаты</span></button>
+    </nav>
+    <section id="team" aria-labelledby="team-title" aria-roledescription="карусель" hidden>
+      <div class="section-head">
+        <h2 id="team-title">Наши инструкторы</h2>
+        <div class="controls">
+          <button type="button" class="prev" aria-label="Предыдущие инструкторы"></button>
+          <button type="button" id="rotate" aria-label="Приостановить прокрутку"></button>
+          <button type="button" class="next" aria-label="Следующие инструкторы"></button>
+        </div>
+      </div>
+      <div id="portraits"></div>
+    </section>
+  </main>
+  <dialog id="service" aria-labelledby="section" aria-describedby="notice">
+    <h1 id="section"></h1>
+    <p id="notice">Этот раздел пока недоступен на терминале. Обратитесь к администратору школы.</p>
+    <form method="dialog"><button type="submit" autofocus>На главную</button></form>
+  </dialog>
+  <dialog id="profile" aria-labelledby="name">
+    <div class="profile-head">
+      <div id="photo"></div>
+      <div>
+        <p id="role"></p>
+        <h1 id="name"></h1>
+        <div id="disciplines"></div>
+      </div>
+    </div>
+    <p id="bio" tabindex="0"></p>
+    <form method="dialog">
+      <button type="button" class="prev" aria-label="Предыдущий инструктор"></button>
+      <button type="submit" autofocus>На главную</button>
+      <button type="button" id="book-profile">Записаться</button>
+      <button type="button" class="next" aria-label="Следующий инструктор"></button>
+    </form>
+  </dialog>
+  <dialog id="booking" aria-labelledby="book-title">
+    <div class="book-header">
+      <button type="button" id="book-back">Назад</button>
+      <h1 id="book-title"></h1>
+      <button type="button" id="book-home">На главную</button>
+    </div>
+    <div id="book-body"></div>
+    <div id="book-footer"></div>
+  </dialog>
+</body>
+</html>

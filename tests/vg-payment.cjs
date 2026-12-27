@@ -56,8 +56,8 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         assert.deepEqual(request,{request_id:starts.at(-1).request_id});
         prints.push(request.request_id);
         const last=starts.at(-1);
-        const sent=last.kind==='rent'?1:last.tickets.reduce((n,t)=>n+t.quantity,0);
-        return route.fulfill({json:printError?{print_state:'check'}:{print_state:'queued',sent}});
+        const sent=(last.kind==='rent'?1:(last.tickets||[]).reduce((n,t)=>n+t.quantity,0))+(order.purchase_print?1:0);
+        return route.fulfill({json:printError?{print_state:'check'}:{print_state:'queued',sent,receipt_pending:order.purchase_print===true}});
       }
       if(file==='/api/vg/checkout/start'){
         const data=req.postDataJSON();
@@ -69,7 +69,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
             const delivery=data.kind==='rent'?[{title:'Прокат № 15',code:'rent_order:RNT-'+'A'.repeat(20)}]:
               ['A','B'].map(v=>({title:'В одну сторону',code:v.repeat(16)}));
             if (partial) delivery.pop();
-            order={mode,provider,amount:data.amount,reference:129,delivery,print_available:true};
+            order={mode,provider,amount:data.amount,reference:129,delivery,print_available:true,purchase_print:true};
             state='fulfilled';
             return route.fulfill({json:data.kind==='rent'?{...order,state}:{...order,state:'processing',delivery:undefined}});
           }
@@ -272,7 +272,18 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       assert.equal(starts.at(-1).mode,'qr');
       assert.equal(starts.at(-1).provider,'tinkoff');
       assert.equal(starts.at(-1).kind,'wallet');
-      await tap('[data-checkout=cancel]');
+      const beforeSummary=prints.length;
+      order={...order,print_available:true,purchase_print:true};
+      state='fulfilled';
+      await page.clock.fastForward(3100);
+      await page.locator('[data-checkout=print]').waitFor();
+      assert.equal(prints.length,beforeSummary);
+      assert(await fits());
+      await tap('[data-checkout=print]');
+      await page.getByText('Заберите данные покупки').waitFor();
+      assert.match(await page.innerText('dialog'),/Чек формируется/);
+      assert.equal(prints.length,beforeSummary+1);
+      await tap('dialog [data-action=home]');
       await tap('[data-action=tickets]');
       await tap('[data-trip=more]');
       await tap('[data-trip=pay]');
@@ -324,6 +335,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       assert.equal(prints.length,beforePrint+2);
       assert.equal(await code.count(),0);
       assert(await fits());
+      assert.match(await page.innerText('dialog'),/Чек формируется/);
       await capture(page.locator('dialog'),'paper-tickets-'+viewport.width);
       await tap('[data-checkout=codes]');
       await code.waitFor();
@@ -449,6 +461,17 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       assert.notEqual(starts.at(-1).request_id,starts.at(-2).request_id);
       assert.equal(polls,beforePoll);
     }
+    printError=false;
+    const previousPrints=prints.length;
+    order=bankReply={state:'fulfilled',mode,provider,amount:1200,reference:135,print_available:true,purchase_print:true};
+    await tap('[data-action=pass]');
+    await tap('[data-pass=select]');
+    await tap('[data-pass=pay]');
+    await page.getByText('Заберите данные покупки').waitFor();
+    assert.match(await page.innerText('dialog'),/Скипасс пополнен.*Чек формируется/);
+    assert.equal(prints.length,previousPrints+1);
+    assert(await fits());
+    await tap('dialog [data-action=home]');
     bankReply=null;
     deviceOffline=true;
     await tap('[data-action=tickets]');

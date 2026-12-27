@@ -12,6 +12,61 @@ import time
 from vg_diagnostics import failure
 
 
+PURCHASE_TITLES = {'tickets': 'Канатная дорога', 'rent': 'Прокат оборудования',
+                   'wallet': 'Пополнение локеров', 'skipass': 'Пополнение скипасса'}
+RECEIPT_URL = re.compile(r'https://vg-admin\.eskimos\.ski/api/v1/public/receipts/[a-zA-Z0-9_-]{32,1400}/view\?signature=[a-f0-9]{64}')
+
+
+def purchase_page(job, result):
+    """Only the authenticated CRM print response can supply the private link."""
+    info = result.get('purchase')
+    if (not isinstance(info, dict) or info.get('kind') != job['kind']
+            or not isinstance(info.get('receipt_url'), str) or not RECEIPT_URL.fullmatch(info['receipt_url'])
+            or not isinstance(info.get('paid_at'), str)
+            or not re.fullmatch(r'[0-9]{2}\.[0-9]{2}\.[0-9]{4} [0-9]{2}:[0-9]{2}', info['paid_at'])):
+        return None
+    return {'receipt_url': info['receipt_url'], 'paid_at': info['paid_at']}
+
+
+def render_purchase(job, page, width=576, fonts=None):
+    """One summary per paid basket. This link is neither a gate code nor a fiscal QR."""
+    from PIL import Image, ImageDraw, ImageFont
+    import qrcode
+
+    if fonts is None:
+        home = Path(os.environ['WINDIR']) / 'Fonts'
+        fonts = (home / 'arial.ttf', home / 'arialbd.ttf')
+    px = lambda n: round(n * width / 576)
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, border=4)
+    qr.add_data(page['receipt_url'], optimize=0)
+    qr.make(fit=True)
+    qr.box_size = width // (qr.modules_count + 8)
+    if qr.box_size < 3:
+        raise ValueError('Receipt link too dense for this printer')
+    code = qr.make_image().get_image().convert('L')
+    image = Image.new('L', (width, px(390) + code.height), 255)
+    draw = ImageDraw.Draw(image)
+
+    def label(y, text, size, bold=False):
+        font = ImageFont.truetype(str(fonts[int(bold)]), px(size))
+        draw.text((width//2, px(y)), text, font=font, anchor='mm', fill=0)
+
+    label(42, 'ДАННЫЕ ПОКУПКИ', 33, True)
+    reference = '' if job['kind'] == 'rent' else '   ·   Заказ № ' + str(job['reference'])
+    label(89, page['paid_at'] + reference, 23)
+    draw.line((px(25), px(124), width-px(25), px(124)), fill=0, width=px(2))
+    title = PURCHASE_TITLES[job['kind']]
+    if job['kind'] == 'tickets':
+        title += ' · ' + str(job['count']) + ' шт.'
+    label(161, title, 30, True)
+    label(218, 'Оплачено  ' + format(job['amount'], ',').replace(',', ' ') + ' руб.', 36, True)
+    label(277, 'Открыть кассовый чек', 29, True)
+    image.paste(code, ((width-code.width)//2, px(306)))
+    draw.text((width//2, image.height-px(43)), 'Сохраните QR-код до получения чека',
+              font=ImageFont.truetype(str(fonts[0]), px(24)), anchor='mm', fill=0)
+    return image.point(lambda value: 255 if value >= 154 else 0, mode='1')
+
+
 def valid_pages(kind, count, pages):
     if kind not in ('tickets', 'rent') or not isinstance(pages, list) or not 1 <= count <= 50 or len(pages) != count:
         return False
@@ -164,12 +219,19 @@ class WindowsQueue:
 
     def send(self, job, pages, accepted):
         with self.device() as (dc, width, height):
-            images = [render_page(job['kind'], job['reference'], job['day'], page, i, len(pages), width)
-                      for i, page in enumerate(pages, 1)]
+            images = [render_page(job['kind'], job['reference'], job['day'], page, i, job['count'], width)
+                      for i, page in enumerate(pages[:job['count']], 1)]
             if any(image.height > height for image in images):
                 raise OSError('Paper length too short')
             for image in images:
                 self.submit(dc, image)
+                accepted()
+            # A short roll setting or a dense receipt must not suppress valid tickets.
+            if len(pages) > job['count']:
+                summary = render_purchase(job, pages[-1], width)
+                if summary.height > height:
+                    raise OSError('Paper length too short for purchase')
+                self.submit(dc, summary)
                 accepted()
 
 
@@ -197,16 +259,16 @@ class GuestPrinter:
         with self.lock:
             self.job = None
             kind = data['kind']
-            if (kind not in ('rent', 'tickets') or result['state'] != 'ready'
+            if (kind not in PURCHASE_TITLES or result['state'] != 'ready'
                     or type(result.get('reference')) is not int or result['reference'] <= 0
                     or (data['mode'] == 'qr' and data.get('provider') != 'tinkoff')):
                 return
-            count = 1 if kind == 'rent' else sum(line['quantity'] for line in data['tickets'])
-            if not 1 <= count <= 50:
+            count = 1 if kind == 'rent' else sum(line['quantity'] for line in data.get('tickets', []))
+            if count > 50 or (kind == 'tickets' and not count):
                 return
             self.job = dict(request=data['request_id'], reference=result['reference'], amount=data['amount'],
                             mode=data['mode'], provider=data.get('provider'), kind=kind, count=count,
-                            day=data['pickup_date' if kind == 'rent' else 'visit_date'],
+                            day=data.get('pickup_date' if kind == 'rent' else 'visit_date'),
                             expires=time.monotonic()+410, fulfilled=False)
 
     def observe(self, request, result):
@@ -217,6 +279,10 @@ class GuestPrinter:
             if result.get('state') in ('review', 'failed', 'cancelled', 'expired'):
                 self.job = None
             elif result.get('state') == 'fulfilled' and self.matches(job, result):
+                job['purchase'] = result.get('purchase_print') is True
+                if not job['count'] and not job['purchase']:
+                    job['fulfilled'] = False
+                    return
                 job['expires'] = min(job['expires'], time.monotonic()+90)
                 job['fulfilled'] = True
                 result['print_available'] = True
@@ -238,14 +304,21 @@ class GuestPrinter:
                     if old:
                         return {'print_state': 'queued' if old[0] == old[1] else 'check', 'sent': old[0]}
                     # Read only status. A print request can never create a checkout or run a bank command.
-                    result = lookup(job['mode'])
-                    pages = result.get('delivery')
+                    result = lookup(job['mode'], job['purchase'])
+                    pages = result.get('delivery', [])
                     if (not self.matches(job, result) or time.monotonic() >= job['expires']
-                            or not valid_pages(job['kind'], job['count'], pages)):
+                            or (job['count'] and not valid_pages(job['kind'], job['count'], pages))
+                            or (not job['count'] and pages != [])):
+                        return {'print_state': 'unavailable'}
+                    # Never discard valid gate or pickup codes because the purchase link is unavailable.
+                    summary = purchase_page(job, result) if job['purchase'] else None
+                    if summary:
+                        pages = [*pages, summary]
+                    if not pages:
                         return {'print_state': 'unavailable'}
                     with db:
                         db.execute('INSERT INTO guest_print (request,checkout_id,total) VALUES (?,?,?)',
-                                   (request, job['reference'], job['count']))
+                                   (request, job['reference'], job['count'] + int(job['purchase'])))
 
                     def accepted():
                         with db:
@@ -253,7 +326,12 @@ class GuestPrinter:
 
                     self.queue.send(job, pages, accepted)
                     sent = db.execute('SELECT sent FROM guest_print WHERE request=?', (request,)).fetchone()[0]
-                    return {'print_state': 'queued' if sent == len(pages) else 'check', 'sent': sent}
+                    response = {'print_state': 'queued' if sent == len(pages) else 'check', 'sent': sent}
+                    if job['purchase'] and not summary:
+                        response['print_state'] = 'check'
+                    if summary:
+                        response['receipt_pending'] = result['purchase'].get('pending') is True
+                    return response
             except Exception as error:
                 failure('print', 'print_failed', {'request_id': request}, error)
                 # The driver may already have taken one or more pages. Do not resubmit.
