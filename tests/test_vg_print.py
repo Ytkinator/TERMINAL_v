@@ -18,6 +18,7 @@ SERVER = SimpleNamespace(TERMINAL_CODE='test-key', BACKEND_API_BASE_URL='https:/
 
 
 LINK = SERVER.BACKEND_API_BASE_URL + '/api/v1/public/receipts/' + 'a'*720 + '/view?signature=' + 'b'*64
+SHORT_LINK = SERVER.BACKEND_API_BASE_URL + '/api/s/TestOnlyNoRealOrder_01'
 
 
 class PrintTests(unittest.TestCase):
@@ -76,6 +77,131 @@ class PrintTests(unittest.TestCase):
         self.assertEqual(self.service.request('print', self.request)['print_state'], 'check')
         self.assertEqual(self.jobs, ['A'*16, 'B'*16])
 
+    def rental(self):
+        self.start = dict(self.request, amount=1600, kind='rent', mode='qr', provider='tinkoff',
+                          pickup_date='2026-12-29', duration_minutes=60, selection=[dict(kind='kit', id=7, quantity=1)])
+        self.pickup = 'rent_order:RNT-'+'TEST'*5
+        self.response.update(delivery=[dict(code=self.pickup, title='Прокат № 123', receipt_url='untrusted')],
+                             purchase_print=True, purchase=dict(kind='rent', paid_at='27.12.2026 10:25',
+                                                               terminal_id=1, receipt_url=LINK, pending=True))
+        self.ready()
+
+    def test_rental_claims_one_sheet_and_never_reprints_either_qr(self):
+        self.rental()
+        self.assertEqual(self.service.request('print', self.request),
+                         dict(print_state='queued', sent=1, receipt_pending=True))
+        self.assertEqual(self.queue.send.call_args.args[1], [
+            dict(code=self.pickup, title='', paid_at='27.12.2026 10:25', terminal_id=1, receipt_url=LINK)])
+        self.assertEqual(self.service.request('print', self.request), dict(print_state='queued', sent=1))
+        self.queue.send.assert_called_once()
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT sent,total FROM guest_print').fetchone(), (1, 1))
+        for value in (self.pickup, LINK):
+            self.assertNotIn(value.encode(), self.path.read_bytes())
+
+    def test_short_receipt_link_stays_private_and_only_replaces_the_receipt_qr(self):
+        self.rental()
+        self.response['purchase']['receipt_short_url'] = SHORT_LINK
+        self.assertNotIn('purchase', self.service.request('status', self.request))
+        for _ in range(2):
+            self.assertEqual(self.service.request('print', self.request)['sent'], 1)
+        self.queue.send.assert_called_once()
+        self.assertEqual(self.queue.send.call_args.args[1], [
+            dict(code=self.pickup, title='', paid_at='27.12.2026 10:25', terminal_id=1, receipt_url=SHORT_LINK)])
+        self.assertNotIn(SHORT_LINK.encode(), self.path.read_bytes())
+
+    def test_invalid_short_link_falls_back_to_signed_link_only(self):
+        self.rental()
+        info = self.response['purchase']
+        for alias in (None, 42, SHORT_LINK[:-1], SHORT_LINK + '?next=bad', SHORT_LINK + '/view',
+                      SHORT_LINK.replace('vg-admin.eskimos.ski', 'example.invalid')):
+            info['receipt_short_url'] = alias
+            self.assertEqual(vg_print.purchase_page(self.printer.job, self.response)['receipt_url'], LINK)
+        info.update(receipt_url='https://example.invalid/', receipt_short_url=SHORT_LINK)
+        self.assertIsNone(vg_print.purchase_page(self.printer.job, self.response))
+
+    def test_sber_rental_submits_one_gdi_document_for_two_print_requests(self):
+        try:
+            import qrcode
+            from PIL import ImageWin
+        except ImportError:
+            self.skipTest('Install requirements-vg-print.txt for GDI tests')
+        bank = Mock(processor='sber', requires_scan=True)
+        bank.check.return_value = {'stage': 'ready'}
+        bank.debit.return_value = ('approved', '000123456789', None)
+        queue = vg_print.WindowsQueue('test')
+        self.printer.queue = queue
+        service = Checkout(SERVER, bank, self.path.parent/'bank.sqlite3', 'k'*32, self.printer)
+        start = dict(self.request, amount=1600, kind='rent', mode='acquiring', provider=None,
+                     pickup_date='2026-12-29', duration_minutes=60, selection=[dict(kind='kit', id=7, quantity=1)],
+                     name='Тест', phone='+79000000000')
+        self.quote.update(mode='acquiring', provider=None, pinpad_verified=True)
+        self.response = dict(self.quote, state='fulfilled', purchase_print=True,
+                             delivery=[dict(title='Выдача проката', code='rent_order:RNT-'+'TEST'*5)],
+                             purchase=dict(kind='rent', paid_at='27.12.2026 10:25', terminal_id=1,
+                                           receipt_url=LINK, receipt_short_url=SHORT_LINK, pending=True))
+        dc = Mock()
+        render = vg_print.render_purchase
+        fonts = LayoutTests.fonts()
+        with patch.object(queue, 'device') as device, patch.object(ImageWin, 'Dib') as dib, \
+                patch('vg_print.sample_page', return_value=Mock(height=800)), \
+                patch('vg_print.render_purchase', side_effect=lambda *a, **kw: render(*a, fonts=fonts, **kw)):
+            device.return_value.__enter__.return_value = (dc, 576, 970)
+            result = service.request('start', start)
+            self.assertTrue(result['print_available'])
+            self.assertNotIn('purchase', result)
+            for _ in range(2):
+                result = service.request('print', self.request)
+                self.assertEqual((result['print_state'], result['sent']), ('queued', 1))
+            bank.debit.assert_called_once()
+            dc.StartDoc.assert_called_once()
+            dc.EndDoc.assert_called_once()
+            dib.return_value.draw.assert_called_once()
+            self.assertEqual(dib.call_args.args[0].size, (576, 670))
+
+    def test_invalid_rental_link_preserves_pickup_without_trusting_delivery_url(self):
+        self.rental()
+        self.response['purchase']['receipt_url'] = 'https://example.invalid/'
+        for _ in range(2):
+            self.assertEqual(self.service.request('print', self.request), dict(print_state='check', sent=1))
+        self.assertEqual(self.queue.send.call_args.args[1], [dict(code=self.pickup, title='')])
+        self.queue.send.assert_called_once()
+
+    def test_short_driver_page_preserves_pickup_and_remembers_incomplete_print(self):
+        self.rental()
+        queue = vg_print.WindowsQueue('test')
+        self.printer.queue = queue
+        with patch.object(queue, 'device') as device, patch.object(queue, 'submit') as submit, \
+                patch('vg_print.render_purchase', side_effect=ValueError()), patch('vg_print.render_page') as pickup:
+            device.return_value.__enter__.return_value = (None, 576, 800)
+            pickup.return_value.height = 727
+            for _ in range(2):
+                self.assertEqual(self.service.request('print', self.request), dict(print_state='check', sent=1))
+            submit.assert_called_once_with(None, pickup.return_value)
+            self.assertEqual(pickup.call_args.args[3]['code'], self.pickup)
+
+    def test_skipass_uses_local_number_and_print_only_sale_details(self):
+        card = '0002080A01234567'
+        self.start = dict(self.request, amount=1600, kind='skipass', mode='qr', provider='tinkoff',
+                          card_number=card, tariff_id=48)
+        self.response = dict(self.quote, state='fulfilled', purchase_print=True,
+                             purchase=dict(kind='skipass', paid_at='27.12.2026 10:25', terminal_id=4,
+                                           tariff_name='  Дневной  \n  6 часов ', card_number='FFFFFFFF',
+                                           receipt_url=LINK, pending=True))
+        self.ready()
+        self.assertNotIn('purchase', self.service.request('status', self.request))
+        self.assertEqual(self.service.request('print', dict(self.request, card_number='FFFFFFFF')),
+                         dict(print_state='unavailable'))
+        self.assertEqual(self.service.request('print', self.request),
+                         dict(print_state='queued', sent=1, receipt_pending=True))
+        self.assertEqual(self.queue.send.call_args.args[1], [
+            dict(card_number=card, paid_at='27.12.2026 10:25', terminal_id=4,
+                 tariff_name='Дневной 6 часов', receipt_url=LINK)])
+        self.assertNotIn('card_number', self.printer.job)
+        self.assertNotIn(card.encode(), self.path.read_bytes())
+        self.service.request('print', self.request)
+        self.queue.send.assert_called_once()
+
     def test_local_topup_requires_approved_matching_debit_and_never_charges_again(self):
         bank = Mock(processor='sber', requires_scan=False)
         bank.debit.return_value = ('approved', '000123456789', None)
@@ -94,6 +220,7 @@ class PrintTests(unittest.TestCase):
         service.request('print', self.request)
         bank.debit.assert_called_once()
         self.assertEqual(self.jobs, [LINK])
+        self.assertEqual(self.queue.send.call_args.args[1][0]['card_number'], '000AB123')
 
     def test_only_local_fulfilled_order_can_print_no_payload_from_browser(self):
         self.ready()
@@ -181,6 +308,94 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(image.width, width)
             self.assertEqual(image.tobytes(), vg_print.render_purchase(dict(job, reference=1), info, width, self.fonts()).tobytes())
             self.assertNotEqual(image.tobytes(), vg_print.render_purchase(job, dict(info, receipt_url=LINK[:-1]+'1'), width, self.fonts()).tobytes())
+
+    def test_skipass_fields_fit_and_long_service_wraps_above_receipt_code(self):
+        try:
+            import qrcode
+            from PIL import ImageDraw
+        except ImportError:
+            self.skipTest('Install requirements-vg-print.txt for render tests')
+        labels = []
+        draw_text = ImageDraw.ImageDraw.text
+
+        def record_text(draw, xy, text, fill=None, font=None, anchor=None, *args, **kwargs):
+            left, _, right, _ = draw.textbbox(xy, text, font=font, anchor=anchor)
+            self.assertTrue(0 <= left < right <= width, text)
+            labels.append(text)
+            return draw_text(draw, xy, text, fill, font, anchor, *args, **kwargs)
+
+        job = dict(kind='skipass', reference=12345678, count=0, amount=1200)
+        info = dict(receipt_url=LINK, paid_at='27.12.2026 10:25', terminal_id=1,
+                    card_number='00'+'F'*18, tariff_name='Дневной '+('А'*42)+' по будням')
+        for width in (360, 384, 576, 960):
+            labels.clear()
+            with patch.object(ImageDraw.ImageDraw, 'text', record_text):
+                image = vg_print.render_purchase(job, info, width, self.fonts(), max_height=970 if width == 576 else None)
+            if width == 576:
+                self.assertLessEqual(image.height, 970)
+            for text in ('Терминал № 01', 'Заказ № 12345678', info['paid_at'], info['card_number'], '1 200 руб.', 'ЧЕК'):
+                self.assertIn(text, labels)
+            lines = labels[labels.index('Услуга')+1:labels.index('Оплачено')]
+            self.assertEqual(''.join(lines).replace(' ', ''), info['tariff_name'].replace(' ', ''))
+            self.assertNotIn(LINK, labels)
+
+    def test_short_receipt_fits_one_compact_rental_page_at_roll_widths(self):
+        try:
+            import qrcode
+            from PIL import Image
+        except ImportError:
+            self.skipTest('Install requirements-vg-print.txt for render tests')
+        job = dict(kind='rent', reference=12345678, day='2026-12-29', count=1, amount=600)
+        page = dict(receipt_url=SHORT_LINK, paid_at='28.12.2026 12:00', terminal_id=1,
+                    code='rent_order:RNT-'+'TEST'*5)
+        for width in (360, 384, 512, 576, 640, 960):
+            with self.subTest(width=width):
+                image = vg_print.render_purchase(job, page, width, self.fonts())
+                self.assertLessEqual(image.height, round(690 * width / 576))
+                if width == 576:
+                    self.assertEqual(image.height, 412 + 205 + 53)
+                try:
+                    import zxingcpp
+                except ImportError:
+                    continue
+                for orientation in (image, image.rotate(180)):
+                    codes = zxingcpp.read_barcodes(orientation.convert('L'))
+                    self.assertCountEqual([c.text for c in codes], [page['code'], SHORT_LINK])
+
+    def test_combined_rental_on_one_driver_page(self):
+        try:
+            import qrcode
+            from PIL import ImageDraw
+        except ImportError:
+            self.skipTest('Install requirements-vg-print.txt for render tests')
+        job = dict(kind='rent', reference=12345678, day='2026-12-29', count=1, amount=1800)
+        page = dict(receipt_url=LINK, paid_at='27.12.2026 10:25', terminal_id=1,
+                    code='rent_order:RNT-'+'TEST'*5, title='Прокат № 12345678')
+        queue = vg_print.WindowsQueue('test')
+        accepted = Mock()
+        labels = []
+        draw_text = ImageDraw.ImageDraw.text
+
+        def record_text(draw, xy, text, *args, **kwargs):
+            labels.append(text)
+            return draw_text(draw, xy, text, *args, **kwargs)
+
+        render = vg_print.render_purchase
+        with patch.object(queue, 'device') as device, patch.object(queue, 'submit') as submit, \
+                patch.object(ImageDraw.ImageDraw, 'text', record_text), \
+                patch('vg_print.purchase_qr', wraps=vg_print.purchase_qr) as qr, \
+                patch('vg_print.render_purchase', side_effect=lambda *a, **kw: render(*a, fonts=self.fonts(), **kw)):
+            device.return_value.__enter__.return_value = (None, 576, 970)
+            queue.send(job, [page], accepted)
+            submit.assert_called_once()
+            self.assertLessEqual(submit.call_args.args[1].height, 970)
+            accepted.assert_called_once_with(missing_receipt=False)
+            self.assertEqual([call.args[0] for call in qr.call_args_list], [page['code'], LINK])
+        for label in ('Терминал № 01', 'Выдача проката', '29.12.2026', '1 800 руб.', 'ЧЕК'):
+            self.assertIn(label, labels)
+        self.assertIn(page['paid_at'], ' '.join(labels))
+        self.assertEqual(labels[labels.index('ЧЕК')+1:], ['Сканируйте, чтобы открыть чек'])
+        self.assertNotRegex(' '.join(labels), 'RNT-|TEST|12345678|Заказ|https:')
 
     def test_rental_has_no_printed_number_but_preserves_the_pickup_qr(self):
         try:

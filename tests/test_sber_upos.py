@@ -102,12 +102,28 @@ class DriverTests(unittest.TestCase):
         self.driver._card_authorize13.assert_not_called()
         self.driver._GetOperationStatusByRequestId.assert_not_called()
 
+    def test_shared_guest_queue_releases_slip_without_reading_or_printing_raw_bytes(self):
+        for guest in ('', ' test-PRINTER ', 'dedicated-guest'):
+            with self.subTest(guest=guest), patch.dict(os.environ, VG_RECEIPT_PRINTER=guest), \
+                    patch('sber_upos.subprocess.run') as run:
+                run.return_value.stdout = b'{}'
+                device().invoke('purchase', 150000, self.request['upos_id'])
+                request = json.loads(run.call_args.kwargs['input'])
+                self.assertEqual(request['print_slip'], guest == 'dedicated-guest')
+                if not request['print_slip']:
+                    result = self.run_worker(**request)
+                    self.assertEqual((result['outcome'], result['slip']), ('approved', 'skipped'))
+        self.kernel.GlobalSize.assert_not_called()
+        self.kernel.GlobalFree.assert_called_with(42)
+        self.assertEqual(self.kernel.GlobalFree.call_count, 2)
+        self.printer.send.assert_not_called()
+
     def test_slip_is_private_and_always_released_even_when_printing_fails(self):
         for failure in (False, True):
             with self.subTest(failure=failure), patch('sber_upos.ct.string_at', return_value=b'slip\0padding'):
                 self.kernel.GlobalSize.return_value = 12
                 self.printer.send.side_effect = OSError() if failure else None
-                reply = self.run_worker()
+                reply = self.run_worker(print_slip=True)
                 self.assertEqual(reply, dict(outcome='approved', reference=REFERENCE, minor=150000,
                                              upos_id=self.request['upos_id'],
                                              stage='completed', slip='failed' if failure else 'queued'))

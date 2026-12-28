@@ -151,19 +151,23 @@ const kioskPayment = (() => {
     const result=await send('print',{request_id:session.id},90000);
     if (current!==session) return;
     session.phase='end';
-    const ok=result.print_state==='queued' && result.sent===session.pages+Number(session.purchase);
+    const combined=rent && session.purchase && result.sent===1;
+    // Keep accepting two sheets while the previous local print service is in use.
+    const ok=result.print_state==='queued' && (combined || result.sent===session.pages+Number(session.purchase));
     const receiptHint=result.receipt_pending
-      ? 'Чек формируется. Сканируйте QR-код на листке «Данные покупки». Страница обновится автоматически.'
-      : 'Откройте чек по QR-коду на листке «Данные покупки».';
+      ? 'Чек формируется. Сканируйте QR-код под заголовком «ЧЕК». Страница обновится автоматически.'
+      : 'Откройте чек по QR-коду под заголовком «ЧЕК».';
     if (!session.pages) {
       notice(session,ok?'Заберите данные покупки':'Проверьте печать',ok?'printer':'circle-alert',
         done[session.kind]+' '+(ok?receiptHint:'Не платите повторно. Если бумага не вышла, обратитесь в кассу с номером заказа.'),homeButton);
       activity();
       return;
     }
-    const hint=ok ? (rent?'Покажите QR-код на талоне сотруднику проката.':
+    const hint=ok ? (combined?'Покажите верхний QR-код сотруднику проката.':
+      rent?'Покажите QR-код на талоне сотруднику проката.':
       single?'Для прохода поднесите код билета к сканеру турникета.':'Заберите все билеты. Всего — '+session.pages+'. Для прохода используйте код каждого билета.')+
       (session.purchase?' '+receiptHint:' Если бумага не вышла, обратитесь в кассу.') :
+      combined?'Покажите талон сотруднику проката. За чеком обратитесь в кассу. Не платите повторно.':
       'Заказ оплачен. Не платите повторно. Если вы получили не все документы, обратитесь в кассу с номером заказа.'+(session.mode==='qr'?' Заказ доступен на телефоне.':'');
     const fallback=session.codes?'<button class="'+(ok?'passSecondary':'primary')+'" data-checkout="codes">'+
       icon('qr-code')+(rent?'Показать код выдачи':'Показать билеты')+'</button>':'';

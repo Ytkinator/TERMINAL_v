@@ -56,7 +56,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         assert.deepEqual(request,{request_id:starts.at(-1).request_id});
         prints.push(request.request_id);
         const last=starts.at(-1);
-        const sent=(last.kind==='rent'?1:(last.tickets||[]).reduce((n,t)=>n+t.quantity,0))+(order.purchase_print?1:0);
+        const sent=last.kind==='rent'?1:(last.tickets||[]).reduce((n,t)=>n+t.quantity,0)+(order.purchase_print?1:0);
         return route.fulfill({json:printError?{print_state:'check'}:{print_state:'queued',sent,receipt_pending:order.purchase_print===true}});
       }
       if(file==='/api/vg/checkout/start'){
@@ -364,6 +364,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       assert(await page.isEnabled('[data-rent=card]'));
       await page.locator('[data-rent=card]').evaluate(b=>{b.click(); b.click();});
       await page.getByText('Заберите талон проката',{exact:true}).waitFor();
+      assert.match(await page.innerText('dialog'),/верхний QR-код сотруднику проката.*«ЧЕК»/s);
       assert.equal(prints.length,beforePrint+3);
       assert(await fits());
       await capture(page.locator('dialog'),'paper-rent-'+viewport.width);

@@ -68,7 +68,11 @@ class SberPinpad:
         # Do not pass .env, CRM credentials, card data or identifiers on the command line.
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             'SYSTEMROOT', 'WINDIR', 'TEMP', 'TMP', 'PROGRAMDATA', 'LOCALAPPDATA', 'USERPROFILE', 'APPDATA'}}
-        request = dict(action=action, terminal=self.terminal, printer=self.printer, minor=minor, upos_id=upos_id)
+        # The guest GDI queue falls back to SBER_SLIP_PRINTER in vg_kiosk.
+        # RAW text on that same roll would run into the next (rotated) document.
+        guest = os.getenv('VG_RECEIPT_PRINTER', '').strip() or self.printer
+        request = dict(action=action, terminal=self.terminal, printer=self.printer, minor=minor, upos_id=upos_id,
+                       print_slip=guest.casefold() != self.printer.casefold())
         try:
             process = subprocess.run(
                 [str(self.python), '-I', '-B', '-S', str(Path(__file__).resolve())],
@@ -209,6 +213,8 @@ def print_slip(address, printer, kernel):
     if not address:
         return 'none'
     try:
+        if printer is None:
+            return 'skipped'
         # UPOS owns the representation. Never parse a receipt as approval or
         # persist its bytes in the application, the journal or the IPC response.
         size = kernel.GlobalSize(address)
@@ -256,7 +262,7 @@ def execute(driver, kernel, request, printer_factory=SlipPrinter):
                 status = lookup(ct.byref(query), None)
             outcome, reference = decision(code, answer, minor, status) if answer.request_id == upos_id else UNKNOWN
         finally:
-            slip = print_slip(answer.check, printer, kernel)
+            slip = print_slip(answer.check, printer if request.get('print_slip') is True else None, kernel)
         result = dict(stage='completed', outcome=outcome, reference=reference, minor=minor, slip=slip,
                       upos_id=answer.request_id)
         if outcome == 'declined':
