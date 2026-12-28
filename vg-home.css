@@ -328,6 +328,13 @@ dialog:has(.rentContact){width:min(95vw,46rem)}
 .rentFields label>input,.rentFields label>span{display:flex;align-items:center;gap:.35rem;border:2px solid var(--line);border-radius:.7rem;padding:.7rem}
 .rentFields label:focus-within>input,.rentFields label:focus-within>span{border-color:var(--blue);box-shadow:0 0 0 3px var(--ice)}
 .rentFields input{min-width:0;width:100%;font:inherit;color:inherit;outline:0;border:none;padding:0;user-select:text}
+dialog:has(.passContact){width:min(95vw,35rem)}
+.passContact .rentFields{grid-template-columns:1fr;font-size:1.45rem;font-variant-numeric:tabular-nums;letter-spacing:.06em}
+.passContact .rentFields span{justify-content:center}
+.passContact .rentFields input{width:14ch;letter-spacing:.06em}
+.passContact .rentFields span:has(:invalid){border-color:var(--orange)}
+.passContact .rentKeys.digits button{max-width:32%;font-size:1.25rem}
+.passContact .rentKeys>div:last-child:before{content:"";flex:1;max-width:32%}
 .rentKeys{display:grid;gap:.35rem;background:var(--ice);border-radius:1rem;padding:.6rem}
 .rentKeys>div{display:flex;justify-content:center;gap:.3rem}
 .rentKeys button{background:white;border-radius:.48rem;min-height:clamp(48px,3rem,80px);box-shadow:0 2px var(--line);flex:1;max-width:9%}

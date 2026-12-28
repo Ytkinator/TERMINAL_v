@@ -253,6 +253,15 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await page.locator('#home').waitFor();
     }
     configured=true; renew=false;
+    const enterReceiptPhone=async()=>{
+      await page.locator('#receiptPhone').waitFor();
+      assert.equal(await page.innerText('#modalTitle'),'Телефон');
+      assert.doesNotMatch(await page.innerText('dialog'),/чек/i);
+      assert(await page.isDisabled('[data-confirm-phone]'));
+      assert(await fits());
+      await page.locator('#receiptPhone').fill('9000000000');
+      await tap('[data-confirm-phone]');
+    };
     for (const viewport of [{width:1080,height:1920},{width:1366,height:768}]) {
       await page.setViewportSize(viewport);
       mode='qr'; provider='tinkoff';
@@ -306,20 +315,48 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await tap('[data-pass=select]');
       await pay.waitFor();
       assert.equal(await pay.count(),1);
-      assert.match(await pay.innerText(),/Оплатить картой/);
+      assert.match(await pay.innerText(),/Далее/);
       assert(await fits());
       assert(await page.locator('.orderActions button').evaluateAll(nodes=>nodes.length===2&&
         nodes.every(n=>n.scrollWidth<=n.clientWidth+1&&n.scrollHeight<=n.clientHeight+1)));
       await capture(page.locator('dialog'),'sber-'+viewport.width);
       const count=starts.length;
       await pay.evaluate(b=>{b.click(); b.click();});
+      assert.equal(starts.length,count);
+      await page.locator('#receiptPhone').waitFor();
+      assert.equal(await page.innerText('#modalTitle'),'Телефон');
+      assert.doesNotMatch(await page.innerText('dialog'),/чек/i);
+      await page.locator('#receiptPhone').fill('1234567890');
+      assert(await page.isDisabled('[data-confirm-phone]'));
+      await tap('[data-review]');
+      await pay.tap();
+      assert.equal(await page.inputValue('#receiptPhone'),'');
+      assert(await fits());
+      await capture(page.locator('dialog'),'receipt-'+viewport.width);
+      for (const digit of ['9','1','delete',...'00000000']) await tap('[data-digit="'+digit+'"]');
+      assert(await page.isDisabled('[data-confirm-phone]'));
+      await tap('[data-digit="0"]');
+      assert(await page.isEnabled('[data-confirm-phone]'));
+      await page.locator('[data-confirm-phone]').evaluate(b=>{b.click();b.click();});
       await page.getByText('Нужно проверить оплату').waitFor();
+      assert.equal(starts.at(-1).receipt_phone,'+79000000000');
+      assert.equal(await page.locator('#receiptPhone').count(),0);
+      assert(!await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage]).includes('9000000000')));
       assert.equal(starts.length,count+1);
       assert.equal(starts.at(-1).request_id,previewId);
       assert.equal(starts.at(-1).mode,'acquiring');
       assert.equal(starts.at(-1).provider,null);
       assert.equal(await code.count(),0);
       assert.match(await page.innerText('dialog'),/Не платите повторно/);
+      await tap('dialog [data-action=home]');
+      await tap('[data-action=storage]');
+      await tap('[data-value="1000"]');
+      await tap('[data-action=topup]');
+      await pay.tap();
+      await enterReceiptPhone();
+      await page.getByText('Нужно проверить оплату').waitFor();
+      assert.equal(starts.at(-1).kind,'wallet');
+      assert.equal(starts.at(-1).receipt_phone,'+79000000000');
       await tap('dialog [data-action=home]');
       await tap('[data-action=tickets]');
       await tap('[data-trip=more]');
@@ -339,7 +376,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await capture(page.locator('dialog'),'paper-tickets-'+viewport.width);
       await tap('[data-checkout=codes]');
       await code.waitFor();
-      assert.equal(starts.length,count+2);
+      assert.equal(starts.length,count+3);
       assert.equal(starts.at(-1).amount,1600);
       assert(await fits());
       await capture(page.locator('dialog'),'tickets-'+viewport.width);
@@ -365,6 +402,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await page.locator('[data-rent=card]').evaluate(b=>{b.click(); b.click();});
       await page.getByText('Заберите талон проката',{exact:true}).waitFor();
       assert.match(await page.innerText('dialog'),/верхний QR-код сотруднику проката.*«ЧЕК»/s);
+      assert.equal(starts.at(-1).receipt_phone,starts.at(-1).phone);
       assert.equal(prints.length,beforePrint+3);
       assert(await fits());
       await capture(page.locator('dialog'),'paper-rent-'+viewport.width);
@@ -372,7 +410,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       await code.waitFor();
       assert.equal(starts.at(-1).name,'АННА');
       assert.equal(starts.at(-1).phone,'+79000000000');
-      assert.equal(starts.length,count+3);
+      assert.equal(starts.length,count+4);
       assert.equal(await page.locator('#guestPhone').count(),0);
       assert(await fits());
       await capture(page.locator('dialog'),'rental-'+viewport.width);
@@ -442,7 +480,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       const count=starts.length, beforePoll=polls;
       await tap('[data-action=pass]');
       await tap('[data-pass=select]');
-      await tap('[data-pass=pay]');
+      await tap('[data-pass=pay]'); await enterReceiptPhone();
       await page.getByText(title,{exact:true}).waitFor();
       const text=await page.innerText('dialog');
       if (held) {
@@ -467,7 +505,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     order=bankReply={state:'fulfilled',mode,provider,amount:1200,reference:135,print_available:true,purchase_print:true};
     await tap('[data-action=pass]');
     await tap('[data-pass=select]');
-    await tap('[data-pass=pay]');
+    await tap('[data-pass=pay]'); await enterReceiptPhone();
     await page.getByText('Заберите данные покупки').waitFor();
     assert.match(await page.innerText('dialog'),/Скипасс пополнен.*Чек формируется/);
     assert.equal(prints.length,previousPrints+1);

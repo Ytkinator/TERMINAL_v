@@ -178,7 +178,9 @@ class Checkout:
 
     def consume_scan(self, data, offer):
         with self.scan_lock:
-            if not self.scan or self.scan[2] <= time.monotonic() or self.proposal != (data, offer):
+            # The guest enters the receipt phone after the scan and price preview.
+            basket = {k: v for k, v in data.items() if k != 'receipt_phone'}
+            if not self.scan or self.scan[2] <= time.monotonic() or self.proposal != (basket, offer):
                 raise InvalidScan()
             self.scan = self.proposal = None
         if offer is not None:
@@ -192,6 +194,8 @@ class Checkout:
         headers = self.credentials.copy()
         if action == 'acquiring' or data.get('mode') == 'acquiring':
             fields = ('start', str(data['amount'])) if action in ('start', 'preview') else (data['outcome'], data.get('reference') or '')
+            if action == 'start' and 'receipt_phone' in data:
+                fields += (data['receipt_phone'],)
             message = '|'.join([headers['X-Terminal-Key'], data['request_id'], *fields])
             headers['X-Pinpad-Signature'] = hmac.new(self.signing_key.encode(), message.encode(),
                                                      hashlib.sha256).hexdigest()
@@ -211,6 +215,9 @@ class Checkout:
             raise ValueError()
         if result.get('state') not in STATES or type(result.get('amount')) is not int:
             raise ValueError('Invalid checkout response')
+        if (action == 'start' and 'receipt_phone' in data and result['state'] == 'ready'
+                and result.get('receipt_phone_saved') is not True):
+            raise ValueError('Receipt destination not accepted')
         if result.get('mode') == 'qr' and result['state'] == 'ready':
             if not QR.fullmatch(result['url']):
                 raise ValueError('Invalid checkout link')
@@ -298,6 +305,14 @@ class Checkout:
             scan = data.pop('scan_id', None) if action == 'preview' else None
             offer = data.pop('offer', None) if action == 'start' else None
             fields = FIELDS[data['kind']]
+            if 'receipt_phone' in data:
+                if (action != 'start' or data['mode'] != 'acquiring' or getattr(self.bank, 'processor', None) != 'sber'
+                        or data['kind'] not in ('wallet', 'skipass', 'rent')
+                        or not re.fullmatch(r'\+7[0-9]{10}', data['receipt_phone'])
+                        or (data['kind'] == 'rent' and data['receipt_phone'] != data.get('phone'))
+                        or (data['kind'] != 'rent' and not data['receipt_phone'].startswith('+79'))):
+                    raise ValueError()
+                fields = fields | {'receipt_phone'}
             if data['kind'] in ('tickets', 'rent'):
                 if action != 'start' or offer is not None:
                     raise ValueError()

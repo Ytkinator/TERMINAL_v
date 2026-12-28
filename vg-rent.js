@@ -163,7 +163,7 @@ const rental = (() => {
       if (device && !snapshot.catalog.stale && model.catalog.payment_mode===device.payment_mode &&
           model.catalog.payment_provider===device?.payment_provider && (card || (device.payment_mode==='qr' && rent==='pay'))) {
         if (card && rent==='pay') return contacts();
-        const guest=card?{name:$('#guestName').value.trim(),phone:'+7'+$('#guestPhone').value}:{};
+        const guest=card?{name:$('#guestName').value.trim(),phone:'+7'+$('#guestPhone').value,receipt_phone:'+7'+$('#guestPhone').value}:{};
         if (kioskPayment.start({kind:'rent',amount:total(),pickup_date:model.date,duration_minutes:minutes(),...guest,
           selection:selected().map(item=>({kind:item.kind,id:item.id,quantity:quantity(item)}))})) return;
       }

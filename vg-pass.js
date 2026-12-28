@@ -270,7 +270,7 @@ const skipass = (() => {
       ' бесплатно до оплаты. Отмена оплаты не отменит изменения.':
       'Срок действия карты истёк. Продление сохранится, даже если вы отмените оплату.';
     order=result.basket||itemData;
-    const payLabel=change?'Обновить и оплатить':renew?'Продлить и оплатить':
+    const payLabel=order.mode==='acquiring' && snapshot.catalog?.data.pinpad_enabled?'Далее'+icon('chevron-right'):change?'Обновить и оплатить':renew?'Продлить и оплатить':
       order.mode==='qr'?icon('qr-code')+'Оплатить по QR':
       order.mode==='acquiring'?icon('credit-card')+'Оплатить картой':icon('credit-card')+'Оплатить';
     const renewal=renew?'<div class="renewalLine"><dt>'+icon('calendar-check')+'Продление до '+esc(result.until.split('-').reverse().join('.'))+
@@ -297,10 +297,49 @@ const skipass = (() => {
     else list();
   }
 
-  function payment() {
-    if (!reviewing || !choice || !dialog.open || !$('.orderReview')) return;
-    if (!order) return;
-    if (kioskPayment.start(order)) {
+  function receiptPhone() {
+    const reviewMarkup=dialog.innerHTML;
+    const keys=['123','456','789','0'].map(row=>'<div>'+[...row].map(digit=>
+      '<button data-digit="'+digit+'">'+digit+'</button>').join('')+
+      (row==='0'?'<button data-digit="delete" aria-label="Удалить цифру">⌫</button>':'')+'</div>').join('');
+    modal('Телефон','<div class="rentContact passContact">'+
+      '<p>Введите 10 цифр, начиная с 9.</p>'+
+      '<div class="rentFields"><label><span>+7 <input id="receiptPhone" type="tel" inputmode="none" '+
+      'aria-label="Телефон" maxlength="10" autocomplete="off" placeholder="900 000 00 00"></span></label></div>'+
+      '<div class="rentKeys digits">'+keys+'</div>'+
+      '<div class="orderActions"><button class="passSecondary" data-review>Назад</button>'+
+      '<button class="primary" data-confirm-phone disabled>'+icon('credit-card')+'Оплатить картой · '+rub(order.amount)+'</button></div></div>',false);
+    const input=$('#receiptPhone'), pay=$('[data-confirm-phone]');
+    function validate() {
+      input.value=input.value.replace(/\D/g,'').slice(0,10);
+      pay.disabled=!/^9\d{9}$/.test(input.value);
+      input.setCustomValidity(input.value && !input.value.startsWith('9')?'Введите мобильный номер с цифры 9':'');
+    }
+    input.oninput=validate;
+    $('.passContact .rentKeys').onpointerdown=e=>e.preventDefault();
+    $('.passContact .rentKeys').onclick=e=>{
+      const digit=e.target.closest('button')?.dataset.digit;
+      if (!digit) return;
+      input.value=digit==='delete'?input.value.slice(0,-1):input.value+digit;
+      validate();
+      input.focus();
+    };
+    $('[data-review]').onclick=()=>{ input.value=''; dialog.innerHTML=reviewMarkup; dialog.scrollTop=0; };
+    pay.onclick=()=>{
+      if (!input.isConnected || pay.disabled || !order || !/^9\d{9}$/.test(input.value)) return;
+      pay.disabled=true;
+      const number='+7'+input.value;
+      input.value='';
+      payment(number);
+    };
+    input.focus();
+  }
+
+  function payment(receipt_phone) {
+    if (!reviewing || !choice || !dialog.open || !order) return;
+    if (!receipt_phone && !$('.orderReview')) return;
+    if (!receipt_phone && order.mode==='acquiring' && snapshot.catalog?.data.pinpad_enabled) return receiptPhone();
+    if (kioskPayment.start(receipt_phone?{...order,receipt_phone}:order)) {
       order=null;
       reviewing=false;
       return;

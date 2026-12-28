@@ -351,6 +351,24 @@ class CheckoutTests(unittest.TestCase):
             self.assertEqual(row, ('uncertain', 0, 45, 1500, upos_id))
         return dict(stage='completed', minor=minor, upos_id=upos_id, outcome='approved', reference=REFERENCE)
 
+    def test_wallet_receipt_phone_only_after_preview_requires_confirmation_before_debit(self):
+        service = self.bridge()
+        data = dict(self.data, receipt_phone='+79000000000')
+        self.preview(service)
+        self.assertEqual(service.request('start', dict(data, receipt_phone='123'))['state'], 'unavailable')
+        self.assertEqual(service.request('start', dict(data, amount=1501))['state'], 'unavailable')
+        self.assertEqual(service.request('start', data)['state'], 'unavailable')
+        self.bank.invoke.assert_not_called()
+        self.quote['receipt_phone_saved'] = True
+        self.preview(service)
+        for _ in range(2):
+            reply = service.request('start', data)
+            self.assertEqual(reply['state'], 'fulfilled')
+            self.assertNotIn(data['receipt_phone'], str(reply))
+        self.bank.invoke.assert_called_once()
+        self.assertNotIn(data['receipt_phone'].encode(), self.path.read_bytes())
+        self.assertNotIn(data['receipt_phone'], str(self.reports))
+
     def test_tickets_without_scan_match_one_approved_payment(self):
         service = self.bridge()
         line = dict(tariff_id=12, unit_price=750, quantity=2, requires_visit_date=True, validity_days=0)
