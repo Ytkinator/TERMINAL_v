@@ -222,6 +222,52 @@ class PrintTests(unittest.TestCase):
         self.assertEqual(self.jobs, [LINK])
         self.assertEqual(self.queue.send.call_args.args[1][0]['card_number'], '000AB123')
 
+    def test_pinpad_topups_wait_for_ertel_and_send_one_purchase_to_windows(self):
+        try:
+            import qrcode
+            from PIL import ImageDraw
+        except ImportError:
+            self.skipTest('Install requirements-vg-print.txt for render tests')
+        render_purchase = vg_print.render_purchase
+        fonts = LayoutTests.fonts()
+        for kind in ('wallet', 'skipass'):
+            with self.subTest(kind=kind):
+                request = {'request_id': str(uuid4())}
+                bank = Mock(processor='sber', requires_scan=True)
+                bank.check.return_value = {'stage': 'ready'}
+                bank.debit.return_value = ('approved', '000123456789', None, None)
+                queue = vg_print.WindowsQueue('test')
+                printer = vg_print.GuestPrinter(queue, self.path)
+                service = Checkout(SERVER, bank, self.path.parent/'bank.sqlite3', 'k'*32, printer)
+                start = dict(request, amount=1600, kind=kind, mode='acquiring', provider=None, card_number='E000123456789ABC')
+                if kind == 'skipass':
+                    start['tariff_id'] = 48
+                self.quote.update(mode='acquiring', provider=None, pinpad_verified=True, receipt_phone_saved=True,
+                                  reference=123 if kind == 'wallet' else 124)
+                self.response = dict(state='unchanged')
+                preview = dict(start, scan_id=service.remember(start['card_number']))
+                self.assertEqual(service.request('preview', preview), {'state': 'unchanged'})
+                self.response = dict(self.quote, state='processing')
+                with patch.object(queue, 'device') as device, patch.object(queue, 'submit') as submit, \
+                        patch('vg_print.sample_page', return_value=Mock(height=800)), \
+                        patch('vg_print.render_purchase', side_effect=lambda *a, **kw: render_purchase(*a, fonts=fonts, **kw)) as render:
+                    device.return_value.__enter__.return_value = (None, 576, 970)
+                    self.assertEqual(service.request('start', dict(start, receipt_phone='+79000000000'))['state'], 'processing')
+                    self.assertEqual(service.request('status', request)['state'], 'processing')
+                    self.assertEqual(service.request('print', request)['print_state'], 'unavailable')
+                    submit.assert_not_called()
+                    self.response.update(state='fulfilled', purchase_print=True,
+                                         purchase=dict(kind=kind, paid_at='27.12.2026 10:25', terminal_id=2,
+                                                       receipt_url=LINK, receipt_short_url=SHORT_LINK, pending=True))
+                    self.assertTrue(service.request('status', request)['print_available'])
+                    self.assertEqual(service.request('print', request), dict(print_state='queued', sent=1, receipt_pending=True))
+                    self.assertEqual(service.request('print', request)['sent'], 1)
+                    bank.debit.assert_called_once()
+                    submit.assert_called_once()
+                    self.assertLessEqual(submit.call_args.args[1].height, 970)
+                    self.assertEqual(render.call_args.args[1]['receipt_url'], SHORT_LINK)
+                    self.assertEqual(render.call_args.args[1]['card_number'], start['card_number'])
+
     def test_only_local_fulfilled_order_can_print_no_payload_from_browser(self):
         self.ready()
         for request in (dict(self.request, delivery=self.pages), dict(self.request, pdf='fake'), dict(request_id=str(uuid4()))):
@@ -279,6 +325,11 @@ class PrintTests(unittest.TestCase):
         self.queue.check.side_effect = OSError()
         self.assertEqual(service.request('start', dict(self.start, mode='acquiring', provider=None))['state'],
                          'printer_unavailable')
+        for kind in ('wallet', 'skipass'):
+            data = dict(self.request, amount=100, kind=kind, mode='acquiring', provider=None, card_number='000AB123')
+            if kind == 'skipass':
+                data['tariff_id'] = 48
+            self.assertEqual(service.request('start', data)['state'], 'printer_unavailable')
         self.post.assert_not_called()
         bank.check.assert_not_called()
         bank.debit.assert_not_called()

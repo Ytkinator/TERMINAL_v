@@ -66,9 +66,46 @@ const base = 'http://localhost:19998';
     await page.goto(base);
     await page.locator('#weather span').filter({hasText:'-4 °C'}).waitFor();
     assert.match(await page.innerText('#clock'),/\d\d:\d\d/);
-    assert.equal(await page.locator('nav button').count(),2);
-    await page.locator('#resortBoard .trails .open').waitFor();
+    const checkHome = async () => {
+      assert.deepEqual(await page.locator('#resortPanel button:visible').allTextContents(),['Часы работы','Карта курорта']);
+      assert.doesNotMatch(await page.innerText('#home'),/Трассы|Подъёмники|Трасса 2|Подъёмник К4/);
+      assert.equal(await page.locator('#resortBoard :is(.state,.objectName)').count(),0);
+      await action('map');
+      await page.locator('#mapCanvas img').evaluate(image => image.decode());
+      assert.equal(await page.locator('#mapStatus,.mapDetails').count(),0);
+      assert.doesNotMatch(await page.innerText('#dialog'),/Трассы|Подъёмники|Трасса 2|Подъёмник К4/);
+      if (!offline && !ticketsEnabled && process.env.VG_PREVIEW) {
+        await page.screenshot({path:path.join(process.env.VG_PREVIEW,'map.png')});
+      }
+      await tap('#in');
+      await page.clock.fastForward(1100);
+      assert.equal(await page.innerText('#mapPercent'),'150%');
+      assert.equal(await page.locator('#mapStatus,.mapDetails').count(),0);
+      await tap('#reset');
+      assert.equal(await page.innerText('#mapPercent'),'100%');
+      await action('close');
+      for (const [width,height] of [[768,1366],[1366,768],[1080,1920]]) {
+        await page.setViewportSize({width,height});
+        assert(await page.locator('#home button:visible').evaluateAll((buttons,count) =>
+          buttons.length === count && buttons.every(button => {
+            const box = button.getBoundingClientRect();
+            return box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
+              box.height >= 48 && button.scrollWidth <= button.clientWidth + 1;
+          }), ticketsEnabled ? 7 : 6));
+        if (!offline && process.env.VG_PREVIEW) await page.screenshot({path:path.join(process.env.VG_PREVIEW,
+          'home-'+width+'-'+(ticketsEnabled?'five':'four')+'.png')});
+      }
+    };
+    await checkHome();
+    ticketsEnabled=false;
+    await page.clock.fastForward(16000);
+    await page.locator('.cards [data-action=tickets]').waitFor({state:'hidden'});
+    await checkHome();
+    ticketsEnabled=true;
+    await page.clock.fastForward(16000);
+    await page.locator('.cards [data-action=tickets]').waitFor();
     await action('hours');
+    await page.locator('.resortDay').first().waitFor();
     assert.equal(await page.locator('.resortDay').count(),30);
     assert.match(await page.innerText('#dialog'), /09:00–16:30\s+17:00–23:00/);
     assert.match(await page.innerText('#dialog'), /Закрыто/);
@@ -85,7 +122,10 @@ const base = 'http://localhost:19998';
     assert.equal(await photos.count(),5);
     await photos.evaluateAll(images => Promise.all(images.map(image => image.decode())));
     assert(await photos.evaluateAll(images => images.every(i => i.naturalWidth && i.clientWidth && i.clientHeight)));
+    // Also cover the optional layout with the full snow report.
+    const showResortPanel = () => page.locator('#resortBoard').evaluate(board => { board.hidden = false; });
     for (const name of ['pass','storage','rent','tickets','map','rates']) {
+      if (name==='map') await showResortPanel();
       await action(name);
       await page.locator(name==='map'?'dialog[open] #modalTitle':'h1').waitFor();
       assert(await page.locator('#inside').evaluate(el => el.scrollHeight===el.clientHeight && el.scrollWidth===el.clientWidth));
@@ -254,6 +294,11 @@ const base = 'http://localhost:19998';
     assert(await page.isVisible('#home') && !await page.isVisible('dialog'));
     offline=true;
     await page.reload({waitUntil:'networkidle'});
+    await checkHome();
+    await action('hours');
+    await page.locator('#resortSchedule .pane').waitFor();
+    await action('close');
+    await showResortPanel();
     await action('map');
     await tap('.mapDetails summary');
     assert.doesNotMatch(await page.innerText('#mapStatus'),/Открыта|Закрыт|Сегодня на горе/);

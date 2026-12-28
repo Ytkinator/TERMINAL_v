@@ -69,6 +69,8 @@ const kioskPayment = (() => {
       unavailable:['Оплата недоступна','cloud-off','Не удалось получить ссылку. Попробуйте позже или обратитесь в кассу.'],
       pinpad_unavailable:['Оплата картой недоступна','cloud-off','Банковский терминал не готов. Деньги не списаны. Обратитесь в кассу.'],
       printer_unavailable:['Печать недоступна','printer','Принтер не готов. Деньги не списаны. Обратитесь в кассу.'],
+      print_missing:['Проверьте печать','circle-alert',done[session.kind]+' Не удалось подтвердить печать. Не платите повторно. Обратитесь в кассу с номером заказа.'],
+      topup_pending:['Оплата получена','circle-alert','Подтверждение пополнения задерживается. Не платите повторно. Покажите номер заказа в кассе.'],
       processing:['Оплата получена','clock','Заказ ещё обрабатывается. Не платите повторно. Если возникнут вопросы, обратитесь в кассу.'],
       payment_pending:pending,
       review
@@ -148,7 +150,7 @@ const kioskPayment = (() => {
     const rent=session.kind==='rent', single=session.pages===1;
     const what=!session.pages?'данные покупки':rent?'талон проката':single?'билет':'билеты';
     notice(session,'Печатаем '+what,'printer','Оплата прошла. Дождитесь окончания печати.');
-    const result=await send('print',{request_id:session.id},90000);
+    const result=await send('print',{request_id:session.id},session.pinpadTopup?30000:90000);
     if (current!==session) return;
     session.phase='end';
     const combined=rent && session.purchase && result.sent===1;
@@ -186,13 +188,32 @@ const kioskPayment = (() => {
     try { showDelivery(session,0); } catch { finish(session,'review'); }
   }
 
+  function showTopupProgress(session) {
+    // Keep this guest's session until we can print or give a definite handoff.
+    const started=Date.now();
+    const what=session.kind==='wallet'?'Пополняем баланс локеров':'Пополняем скипасс';
+    notice(session,'Оплата получена','loader',what+'…<br>Дождитесь печати. Не платите повторно.');
+    const progress=$('.checkoutState [role=status]');
+    let delayed=false;
+    session.clock=setInterval(()=>{
+      if (current!==session || session.phase!=='processing') return;
+      const elapsed=Math.floor((Date.now()-started)/1000);
+      if (elapsed>=90) return finish(session,'topup_pending');
+      if (elapsed>=12 && !delayed) {
+        delayed=true;
+        progress.innerHTML='Ждём подтверждения пополнения. Затем распечатаем данные покупки.<br>Не платите повторно.';
+      }
+    },1000);
+  }
+
   function wait(session) {
+    const topup=session.pinpadTopup && session.phase==='processing';
     session.poll = setTimeout(async()=>{
       if(current!==session) return;
       const version=session.version;
       const result=await send('status',{request_id:session.id});
-      if(current===session && version===session.version) update(session,result);
-    },session.phase==='ready'?2500:3500);
+      if(current===session && version===session.version && session.phase!=='end') update(session,result);
+    },topup?1500:session.phase==='ready'?2500:3500);
   }
 
   async function cancel(session, expired=false) {
@@ -215,6 +236,7 @@ const kioskPayment = (() => {
     if (Date.now()>session.deadline) return finish(session,previous==='processing'?'processing':'review');
     if (['unavailable',undefined].includes(state)) {
       if (previous==='starting' && session.mode==='qr') return finish(session,'unavailable');
+      if (session.pinpadTopup && previous==='processing') return wait(session);
       if (++session.errors>3) return finish(session,'review');
       return wait(session);
     }
@@ -241,15 +263,18 @@ const kioskPayment = (() => {
     } else if (state==='fulfilled' && session.purchase && !session.pages) {
       clearInterval(session.clock);
       return session.mode==='acquiring'?printOrder(session):offerPrint(session);
+    } else if (state==='fulfilled' && session.pinpadTopup) {
+      return finish(session,'print_missing');
     } else if (state==='fulfilled' && session.count) {
       return deliver(session,result.delivery,result.print_available===true);
     } else if (state==='fulfilled' && session.pages && session.mode==='qr' && result.print_available===true) {
       clearInterval(session.clock);
       return offerPrint(session);
     } else if (['pending','processing'].includes(state)) {
-      clearInterval(session.clock);
       if (previous!==state) {
-        if (session.count) notice(session,'Оплата получена','clock','Дождитесь оформления заказа. Не платите повторно.');
+        clearInterval(session.clock);
+        if (session.pinpadTopup && state==='processing') showTopupProgress(session);
+        else if (session.count) notice(session,'Оплата получена','clock','Дождитесь оформления заказа. Не платите повторно.');
         else if (state==='pending') notice(session,'Ожидаем оплату','smartphone',
           session.paperOffer?'Завершите оплату на телефоне. Для печати дождитесь подтверждения на этом экране.':
             'Завершите оплату на телефоне. Возврат на главную не отменяет заказ.',homeButton);
@@ -287,6 +312,7 @@ const kioskPayment = (() => {
     if (item.request_id && (item.mode!==data.payment_mode || item.provider!==(data.payment_provider??null))) return false;
     const tickets=item.kind==='tickets'?item.tickets.reduce((n,t)=>n+t.quantity,0):0;
     const session=current={id:item.request_id||crypto.randomUUID(),kind:item.kind,amount:item.amount,mode,provider,
+      pinpadTopup:mode==='acquiring' && data.pinpad_enabled===true && ['skipass','wallet'].includes(item.kind),
       pages:item.kind==='rent'?1:tickets,
       paperOffer:mode==='qr' && data.guest_printer===true && (item.kind==='rent' || tickets>0 && tickets<=50),
       count:mode==='acquiring'?(item.kind==='rent'?1:tickets):0,

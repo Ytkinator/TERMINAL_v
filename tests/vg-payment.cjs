@@ -16,7 +16,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
     let provider='tinkoff', mode='qr', state, order, remaining=179;
     let change=false, renew=false, refused=false, walletError=null, card='000AB123';
     let configured=false, deviceOffline=false, previewId, partial=false, printError=false;
-    let previewReason, bankReply, polls=0;
+    let previewReason, bankReply, polls=0, statusFailures=0;
     const entry=data=>({data,stale:false,updated:Date.parse(date+'T12:00Z')/1000});
     const tariff = {id:'26',name:'Дневной (10:00 - 16:00)',price:1200,day_type:'weekday',age:'adult'};
     const catalog_config={buttons:[{type:'skipass_topups',title:'Скипасс',
@@ -84,6 +84,7 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
         polls++;
         const request=req.postDataJSON();
         if (request.request_id!==starts.at(-1).request_id) errors.push('wrong id');
+        if (statusFailures>0) {statusFailures--;return route.abort();}
         if (request.cancel && state==='ready') {cancels.push(request.request_id); state='cancelled';}
         return route.fulfill({json:{...order,state,...(state==='ready'?{url}:{})}});
       }
@@ -500,6 +501,74 @@ const capture = async (target,file)=>{ if(out) await target.screenshot({path:pat
       assert.notEqual(starts.at(-1).request_id,starts.at(-2).request_id);
       assert.equal(polls,beforePoll);
     }
+    printError=false;
+    const topup=async(kind)=>{
+      if (kind==='wallet') {
+        await tap('[data-action=storage]');
+        await tap('[data-value="1000"]');
+        await tap('[data-action=topup]');
+      } else {
+        await tap('[data-action=pass]');
+        await tap('[data-pass=select]');
+      }
+      await tap('[data-pass=pay]');
+      await enterReceiptPhone();
+    };
+    for (const kind of ['wallet','skipass']) {
+      await page.setViewportSize(kind==='wallet'?{width:1080,height:1920}:{width:1366,height:768});
+      const count=starts.length, beforePrint=prints.length;
+      state='processing';
+      order={mode,provider,amount:kind==='wallet'?1000:1200,reference:134};
+      bankReply={...order,state};
+      await topup(kind);
+      const progress=page.locator('dialog .lucide-loader');
+      await progress.waitFor();
+      assert.equal(await progress.evaluate(el=>getComputedStyle(el).animationName),'checkoutSpin');
+      assert.match(await page.innerText('dialog'),kind==='wallet'?/Пополняем баланс локеров/:/Пополняем скипасс/);
+      await page.keyboard.press('Escape');
+      assert.equal(await page.locator('dialog button').count(),0);
+      assert(await fits());
+      await capture(page.locator('dialog'),'processing-'+kind);
+      statusFailures=1;
+      await page.clock.fastForward(14000);
+      await page.getByText(/Ждём подтверждения/).waitFor();
+      await page.clock.fastForward(27000);
+      assert.equal(prints.length,beforePrint);
+      assert(await fits());
+      order={...order,purchase_print:true,print_available:true};
+      state='fulfilled';
+      await page.getByText('Заберите данные покупки').waitFor();
+      assert.match(await page.innerText('dialog'),kind==='wallet'?/Баланс для локеров пополнен/:/Скипасс пополнен/);
+      assert.equal(starts.length,count+1);
+      assert.equal(starts.at(-1).kind,kind);
+      await page.clock.fastForward(5000);
+      assert.deepEqual(prints.slice(beforePrint),[starts.at(-1).request_id]);
+      await tap('dialog [data-action=home]');
+    }
+    const beforeTimeout=prints.length;
+    state='processing';
+    order={mode,provider,amount:1000,reference:136};
+    bankReply={...order,state};
+    await topup('wallet');
+    await page.locator('.checkoutState .lucide-loader').waitFor();
+    await page.clock.fastForward(92000);
+    await page.getByText(/Покажите номер заказа в кассе/).waitFor();
+    state='fulfilled';
+    await page.clock.fastForward(5000);
+    assert.equal(prints.length,beforeTimeout);
+    await tap('dialog [data-action=home]');
+    bankReply={...order,state};
+    await topup('wallet');
+    await page.getByText('Проверьте печать').waitFor();
+    assert.equal(prints.length,beforeTimeout);
+    await tap('dialog [data-action=home]');
+    printError=true;
+    order=bankReply={...order,state,print_available:true,purchase_print:true};
+    await topup('wallet');
+    await page.getByText('Проверьте печать').waitFor();
+    assert.equal(prints.length,beforeTimeout+1);
+    assert.equal(await page.locator('[data-checkout=print]').count(),0);
+    await tap('dialog [data-action=home]');
     printError=false;
     const previousPrints=prints.length;
     order=bankReply={state:'fulfilled',mode,provider,amount:1200,reference:135,print_available:true,purchase_print:true};

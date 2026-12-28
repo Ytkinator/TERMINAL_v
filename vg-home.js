@@ -91,6 +91,9 @@ async function syncResort() {
 }
 
 function renderResort() {
+  const board = $('#resortBoard');
+  const scheduleOpen = dialog.open && $('#resortSchedule');
+  if (board.hidden && !scheduleOpen) return;
   // On a cold start the local service may still be fetching its first map.
   if (!boardVersion && !resortEntry && Date.now()-resortStart < resortMaxAge*1000) return;
   const {plan,fresh} = currentResort();
@@ -106,10 +109,12 @@ function renderResort() {
       '<li class="empty">'+(fresh?'Нет объектов':'Нет данных')+'</li>';
     if (list.innerHTML !== markup) list.innerHTML = markup;
   };
-  group('trails',true);
-  group('lifts',false);
-  if (dialog.open && $('#mapStatus')) refreshMapStatus();
-  if (dialog.open && $('#resortSchedule')) renderSchedule();
+  if (!board.hidden) {
+    group('trails',true);
+    group('lifts',false);
+    if (dialog.open && $('#mapStatus')) refreshMapStatus();
+  }
+  if (scheduleOpen) renderSchedule();
   boardVersion = version;
 }
 
@@ -279,13 +284,15 @@ function refreshMapStatus() {
 }
 
 function mapView() {
+  const details = $('#resortBoard').hidden ? '' :
+    '<details class="mapDetails"><summary>Трассы и подъёмники</summary><div id="mapStatus" aria-live="polite"></div></details>';
   modal('Карта курорта',
     '<div id="mapCanvas"><img src="/images/vg/resort-map.webp" draggable="false" alt="Схема трасс и объектов курорта Воробьёвы горы"></div>'+
     '<div class="tools">'+icon('hand')+'<span>Разведите два пальца,<br>чтобы приблизить карту</span>'+
     '<button id="reset">'+icon('maximize')+' Вся карта</button><button id="out" aria-label="Отдалить">'+icon('minus')+'</button>'+
     '<output id="mapPercent" aria-label="Масштаб">100%</output><button id="in" aria-label="Приблизить">'+icon('plus')+'</button></div>'+
-    '<details class="mapDetails"><summary>Трассы и подъёмники</summary><div id="mapStatus" aria-live="polite"></div></details>');
-  refreshMapStatus();
+    details);
+  if (details) refreshMapStatus();
   const box = $('#mapCanvas'), img = $('#mapCanvas img');
   const pointers = new Map();
   let zoom = 1, x = 0, y = 0;

@@ -385,9 +385,9 @@ class Checkout:
                 return {'state': 'review'}
             if db.execute('SELECT 1 FROM operations WHERE request=?', (request,)).fetchone():
                 return self.remote('status', {'request_id': request})
+            if self.printer and getattr(self.bank, 'processor', None) == 'sber' and not self.printer.ready():
+                return {'state': 'printer_unavailable'}
             if data['kind'] in ('tickets', 'rent'):
-                if self.printer and not self.printer.ready():
-                    return {'state': 'printer_unavailable'}
                 if self.bank.check()['stage'] != 'ready':
                     return {'state': 'pinpad_unavailable'}
             if offer is not None or self.requires_scan(data):
