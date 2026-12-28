@@ -128,7 +128,7 @@ class PrintTests(unittest.TestCase):
             self.skipTest('Install requirements-vg-print.txt for GDI tests')
         bank = Mock(processor='sber', requires_scan=True)
         bank.check.return_value = {'stage': 'ready'}
-        bank.debit.return_value = ('approved', '000123456789', None)
+        bank.debit.return_value = ('approved', '000123456789', None, None)
         queue = vg_print.WindowsQueue('test')
         self.printer.queue = queue
         service = Checkout(SERVER, bank, self.path.parent/'bank.sqlite3', 'k'*32, self.printer)
@@ -204,7 +204,7 @@ class PrintTests(unittest.TestCase):
 
     def test_local_topup_requires_approved_matching_debit_and_never_charges_again(self):
         bank = Mock(processor='sber', requires_scan=False)
-        bank.debit.return_value = ('approved', '000123456789', None)
+        bank.debit.return_value = ('approved', '000123456789', None, None)
         service = Checkout(SERVER, bank, self.path.parent/'bank.sqlite3', 'k'*32, self.printer)
         start = dict(self.request, amount=1600, kind='wallet', mode='acquiring', provider=None, card_number='000AB123')
         self.quote.update(mode='acquiring', provider=None, pinpad_verified=True)

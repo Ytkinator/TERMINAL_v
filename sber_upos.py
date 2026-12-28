@@ -18,6 +18,7 @@ UNKNOWN = ('uncertain', None)
 NO_DEBIT = ('declined', None)
 RRN = re.compile(r'(?!0{12})[0-9]{12}')
 TID = re.compile(r'(?!0{8})[0-9]{8}')
+REFUND_ID = re.compile(r'CN:(?=[0-9*]{8,19};)[0-9]{0,6}\*{4,15}[0-9]{4};RN:[1-9][0-9]{0,9};RRN:((?!0{12})[0-9]{12});AC:[A-Za-z0-9]{1,6}')
 # Explicit purchase refusals from UPOS errors.h. Do not infer a refusal
 # from ranges: e.g. duplicate, MAC, late response and reversal are different.
 HOST_REFUSALS = {
@@ -30,6 +31,11 @@ REASONS = {
     4106: 'wrong_pin', 4150: 'limit', 4151: 'expired_card', 4334: 'card_timeout',
     4451: 'insufficient_funds', 4454: 'expired_card', 4455: 'wrong_pin', 4461: 'limit', 4465: 'limit',
 }
+
+
+def valid_refund_id(value, reference):
+    match = REFUND_ID.fullmatch(value) if isinstance(value, str) else None
+    return match is not None and match[1] == reference
 
 
 class SberPinpad:
@@ -101,26 +107,27 @@ class SberPinpad:
     def debit(self, minor, upos_id):
         if (type(minor) is not int or not 1 <= minor <= MAX_MINOR or
                 type(upos_id) is not int or not 1 <= upos_id <= 0xfffffffe):
-            return (*UNKNOWN, None)
+            return (*UNKNOWN, None, None)
         reply = self.invoke('purchase', minor, upos_id)
         if reply.get('stage') in ('runtime', 'busy', 'driver', 'pinpad', 'identity', 'printer'):
             # The worker only emits these stages before entering card_authorize13.
             print('[UPOS] Purchase not started:', reply['stage'], flush=True)
-            return (*NO_DEBIT, 'not_started')
+            return (*NO_DEBIT, 'not_started', None)
         if (reply.get('stage') != 'completed' or type(reply.get('minor')) is not int or reply['minor'] != minor
                 or type(reply.get('upos_id')) is not int or reply['upos_id'] != upos_id):
-            return (*UNKNOWN, None)
+            return (*UNKNOWN, None, None)
         if reply.get('slip') == 'failed':
             print('[UPOS] Slip printing failed. Check the printer and reconcile the slip.', flush=True)
         reference = reply.get('reference')
         if reply.get('outcome') == 'approved' and isinstance(reference, str) and RRN.fullmatch(reference):
-            return 'approved', reference, None
+            source = reply.get('universal_id')
+            return 'approved', reference, None, source if valid_refund_id(source, reference) else None
         if reply.get('outcome') == 'declined' and reference is None:
             reason = reply.get('reason')
-            return (*NO_DEBIT, reason if reason in REASONS.values() else 'declined')
+            return (*NO_DEBIT, reason if reason in REASONS.values() else 'declined', None)
         if reply.get('outcome') == 'uncertain' and reference is None and reply.get('reason') == 'review':
-            return (*UNKNOWN, 'review')
-        return (*UNKNOWN, None)
+            return (*UNKNOWN, 'review', None)
+        return (*UNKNOWN, None, None)
 
 
 # pilot_nt.h + paramsln.h, #pragma pack(1), Windows x86 cdecl.
@@ -265,7 +272,14 @@ def execute(driver, kernel, request, printer_factory=SlipPrinter):
             slip = print_slip(answer.check, printer if request.get('print_slip') is True else None, kernel)
         result = dict(stage='completed', outcome=outcome, reference=reference, minor=minor, slip=slip,
                       upos_id=answer.request_id)
-        if outcome == 'declined':
+        if outcome == 'approved':
+            # Only masked details from this exact successful call may leave the worker.
+            card = answer.card_id.decode('ascii', 'replace').strip()
+            auth = answer.auth_code.decode('ascii', 'replace').strip()
+            source = f'CN:{card};RN:{answer.number};RRN:{reference};AC:{auth}'
+            if valid_refund_id(source, reference):
+                result['universal_id'] = source
+        elif outcome == 'declined':
             result['reason'] = REASONS.get(code, 'declined')
         elif outcome == 'uncertain' and status in (0, 4316):
             # Status answered for this exact timeout. Found or pending reversal

@@ -1,5 +1,6 @@
 import ctypes as ct
 from contextlib import closing, redirect_stdout
+import hmac
 import io
 from http.client import IncompleteRead
 import json
@@ -20,6 +21,7 @@ from vg_payment import Checkout, profile
 
 SERVER = SimpleNamespace(TERMINAL_CODE='test-key', BACKEND_API_BASE_URL=vg_kiosk.CRM)
 REFERENCE = '000123456789'
+SOURCE = 'CN:427600******1234;RN:42;RRN:000123456789;AC:A1B2C3'
 
 
 def device():
@@ -68,6 +70,19 @@ class DriverTests(unittest.TestCase):
             return code
         self.driver._card_authorize13.side_effect = respond
 
+    def test_approved_purchase_only_exports_a_complete_masked_reference(self):
+        fields = dict(rrn=REFERENCE.encode(), auth_code=b'A1B2C3', card_id=b'427600******1234', number=42)
+        self.bank_answer(0, b'00', **fields)
+        self.assertEqual(self.run_worker()['universal_id'], SOURCE)
+        self.bank_answer(0, b'00', **{**fields, 'card_id': b'************1234'})
+        self.assertEqual(self.run_worker()['universal_id'], SOURCE.replace('427600', '******'))
+        for changes in (dict(card_id=b'4276001234561234'), dict(card_id=b'wrong'), dict(number=0),
+                        dict(auth_code=b''), dict(auth_code=b';AC:7'), dict(request_id=13)):
+            self.bank_answer(0, b'00', **{**fields, **changes})
+            self.assertNotIn('universal_id', self.run_worker())
+        self.bank_answer(4451, b'51', **fields)
+        self.assertNotIn('universal_id', self.run_worker())
+
     def test_windows_x86_layout_from_pilot_header(self):
         self.assertEqual(ct.sizeof(sber.Identity), 25)
         a = sber.Answer13
@@ -95,7 +110,7 @@ class DriverTests(unittest.TestCase):
         bank.invoke = Mock()
         for value in (None, True, 0, -1, 0xFFFFFFFF, 0x100000000, '1', 1.0):
             with self.subTest(value=value):
-                self.assertEqual(bank.debit(150000, value), ('uncertain', None, None))
+                self.assertEqual(bank.debit(150000, value), ('uncertain', None, None, None))
                 with self.assertRaises(ValueError):
                     self.run_worker(upos_id=value)
         bank.invoke.assert_not_called()
@@ -242,10 +257,10 @@ class DriverTests(unittest.TestCase):
         with patch.object(bank, 'invoke') as invoke, redirect_stdout(io.StringIO()):
             for stage in ('runtime', 'busy', 'driver', 'pinpad', 'identity', 'printer'):
                 invoke.return_value = dict(stage=stage)
-                self.assertEqual(bank.debit(10, 1), ('declined', None, 'not_started'))
+                self.assertEqual(bank.debit(10, 1), ('declined', None, 'not_started', None))
             for stage in ('worker', 'ready', 'unknown'):
                 invoke.return_value = dict(stage=stage)
-                self.assertEqual(bank.debit(10, 1), ('uncertain', None, None))
+                self.assertEqual(bank.debit(10, 1), ('uncertain', None, None, None))
 
     def test_worker_must_confirm_the_same_id_and_amount_and_return_a_known_reason(self):
         bank = device()
@@ -266,7 +281,7 @@ class DriverTests(unittest.TestCase):
             ]:
                 with self.subTest(changes=changes):
                     invoke.return_value = {**completed, **changes}
-                    self.assertEqual(bank.debit(10, 1), expected)
+                    self.assertEqual(bank.debit(10, 1), (*expected, None))
                     invoke.assert_called_with('purchase', 10, 1)
 
     @patch('sber_upos.subprocess.run')
@@ -282,12 +297,12 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(json.loads(kw['input'])['action'], 'check')
             self.assertIsNone(json.loads(kw['input'])['minor'])
         run.return_value.stdout = b'{"stage":"completed","outcome":"approved","minor":10,"upos_id":23,"reference":"invalid"}'
-        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None))
+        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None, None))
         self.assertEqual(json.loads(run.call_args.kwargs['input'])['upos_id'], 23)
         run.return_value.stdout = b'not-json'
-        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None))
+        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None, None))
         run.side_effect = subprocess.TimeoutExpired('worker', 155)
-        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None))
+        self.assertEqual(bank.debit(10, 23), ('uncertain', None, None, None))
         self.assertEqual(run.call_count, 4)
 
     def test_cli_selects_only_the_requested_diagnostic(self):
@@ -332,6 +347,9 @@ class CheckoutTests(unittest.TestCase):
             self.assertNotIn('scan_id', data)
             return {'state': 'unchanged'}
         if step == 'acquiring':
+            if 'universal_id' in data:
+                message = f"test-key|{self.data['request_id']}|approved|{REFERENCE}|{SOURCE}"
+                self.assertEqual(headers['X-Pinpad-Signature'], hmac.digest(b'k' * 32, message.encode(), 'sha256').hex())
             self.reports.append(data)
             if self.failure:
                 raise TimeoutError()
@@ -350,6 +368,70 @@ class CheckoutTests(unittest.TestCase):
             row = db.execute('SELECT outcome,reported,checkout_id,amount,upos_id FROM operations').fetchone()
             self.assertEqual(row, ('uncertain', 0, 45, 1500, upos_id))
         return dict(stage='completed', minor=minor, upos_id=upos_id, outcome='approved', reference=REFERENCE)
+
+    @patch('vg_payment._dpapi', side_effect=lambda payload, **kw: payload[::-1])
+    def test_refund_reference_is_signed_replayed_then_removed(self, protect):
+        self.quote['supports_refund_reference'] = True
+        self.bank.invoke.side_effect = lambda *args: dict(self.worker(*args), universal_id=SOURCE)
+        service = self.bridge()
+        self.preview(service)
+        self.failure = True
+        self.assertEqual(service.request('start', self.data)['state'], 'unavailable')
+        self.assertEqual(self.reports[0]['universal_id'], SOURCE)
+        with closing(sqlite3.connect(self.path)) as db:
+            sealed, = db.execute('SELECT refund_source FROM operations').fetchone()
+            self.assertNotIn(SOURCE.encode(), sealed)
+            self.failure = False
+            result = self.bridge().retry_saved()
+            self.assertEqual(result['state'], 'fulfilled')
+            self.assertNotIn(SOURCE, json.dumps(result))
+            self.assertEqual(db.execute('SELECT reported,refund_source FROM operations').fetchone(), (1, None))
+        self.assertEqual(self.reports, [self.reports[0]] * 2)
+        self.bank.invoke.assert_called_once()
+
+    @patch('vg_payment._dpapi', side_effect=lambda payload, **kw: payload[::-1])
+    def test_refund_reference_cannot_be_replayed_for_another_purchase(self, protect):
+        self.quote['supports_refund_reference'] = True
+        self.bank.invoke.side_effect = lambda *args: dict(self.worker(*args), universal_id=SOURCE)
+        service = self.bridge()
+        self.preview(service)
+        self.failure = True
+        self.assertEqual(service.request('start', self.data)['state'], 'unavailable')
+        self.failure = False
+        for invalid in [b'broken', f'{uuid4()}|{SOURCE}'.encode()[::-1]]:
+            with closing(sqlite3.connect(self.path)) as db, db:
+                db.execute('UPDATE operations SET refund_source=?', (invalid,))
+            self.assertEqual(service.request('status', dict(request_id=self.data['request_id']))['state'], 'review')
+            self.assertEqual(self.bridge().retry_saved()['state'], 'review')
+        self.assertEqual(len(self.reports), 1)
+        self.bank.invoke.assert_called_once()
+
+    @patch('vg_payment._dpapi', side_effect=OSError())
+    def test_unavailable_protection_still_reports_approval_by_rrn(self, protect):
+        self.quote['supports_refund_reference'] = True
+        self.bank.invoke.side_effect = lambda *args: dict(self.worker(*args), universal_id=SOURCE)
+        service = self.bridge()
+        self.preview(service)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(service.request('start', self.data)['state'], 'fulfilled')
+        self.assertNotIn(SOURCE, output.getvalue())
+        self.assertEqual(self.reports, [dict(request_id=self.data['request_id'], outcome='approved', reference=REFERENCE)])
+        self.assertNotIn(SOURCE.encode(), self.path.read_bytes())
+
+    def test_legacy_backend_gets_only_rrn(self):
+        self.bank.invoke.side_effect = lambda *args: dict(self.worker(*args), universal_id=SOURCE)
+        service = self.bridge()
+        self.preview(service)
+        self.assertEqual(service.request('start', self.data)['state'], 'fulfilled')
+        self.assertNotIn('universal_id', self.reports[0])
+
+    def test_mismatched_refund_id_does_not_change_approval(self):
+        self.quote['supports_refund_reference'] = True
+        self.bank.invoke.side_effect = lambda *args: dict(self.worker(*args), universal_id=SOURCE.replace('000123', '111123'))
+        service = self.bridge()
+        self.preview(service)
+        self.assertEqual(service.request('start', self.data)['state'], 'fulfilled')
+        self.assertNotIn('universal_id', self.reports[0])
 
     def test_wallet_receipt_phone_only_after_preview_requires_confirmation_before_debit(self):
         service = self.bridge()

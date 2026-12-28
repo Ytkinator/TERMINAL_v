@@ -14,7 +14,8 @@ import urllib.error
 import uuid
 
 import vg_sync
-from vg_diagnostics import failure
+from sber_upos import valid_refund_id
+from vg_diagnostics import _dpapi, failure
 
 QR = re.compile(r'https://vg-admin\.eskimos\.ski/api/v1/terminal-checkout#[1-9][0-9]{0,17}\.[a-f0-9]{64}')
 STATES = {'ready', 'pending', 'processing', 'review', 'fulfilled', 'cancelled', 'failed', 'expired'}
@@ -94,6 +95,8 @@ class Checkout:
                         db.execute(f'ALTER TABLE operations ADD COLUMN {field} INTEGER')
                 if 'processor' not in columns:
                     db.execute('ALTER TABLE operations ADD COLUMN processor TEXT')
+                if 'refund_source' not in columns:
+                    db.execute('ALTER TABLE operations ADD COLUMN refund_source BLOB')
                 if 'upos_id' not in columns:
                     db.execute('ALTER TABLE operations ADD COLUMN upos_id INTEGER')
                 db.execute('CREATE UNIQUE INDEX IF NOT EXISTS operations_upos_id ON operations(upos_id)')
@@ -196,6 +199,8 @@ class Checkout:
             fields = ('start', str(data['amount'])) if action in ('start', 'preview') else (data['outcome'], data.get('reference') or '')
             if action == 'start' and 'receipt_phone' in data:
                 fields += (data['receipt_phone'],)
+            if action == 'acquiring' and 'universal_id' in data:
+                fields += (data['universal_id'],)
             message = '|'.join([headers['X-Terminal-Key'], data['request_id'], *fields])
             headers['X-Pinpad-Signature'] = hmac.new(self.signing_key.encode(), message.encode(),
                                                      hashlib.sha256).hexdigest()
@@ -225,6 +230,8 @@ class Checkout:
             result.pop('url', None)
         clean = {key: result[key] for key in ('state', 'amount', 'provider', 'mode', 'remaining', 'reference', 'url', 'pinpad_verified')
                  if key in result}
+        if action == 'start' and result.get('supports_refund_reference') is True:
+            clean['supports_refund_reference'] = True
         if (action == 'status' and result['state'] == 'cancelled' and result.get('mode') == 'acquiring'
                 and result.get('provider') is None and type(result.get('reference')) is int
                 and getattr(self.bank, 'processor', None) == 'sber'):
@@ -399,21 +406,28 @@ class Checkout:
             # A crash at any point past this commit requires reconciliation, never another debit.
             db.execute("INSERT INTO operations (request,outcome,amount,checkout_id,processor,upos_id) "
                        "VALUES (?, 'uncertain',?,?,?,?)", (request, data['amount'], quote['reference'], processor, upos_id))
-        reason = tag = None
+        reason = tag = sealed = None
         if processor == 'sber':
-            outcome, reference, reason = self.debit(data['amount'] * 100, upos_id)
+            outcome, reference, reason, source = self.debit(data['amount'] * 100, upos_id)
+            if (outcome == 'approved' and quote.get('supports_refund_reference') is True
+                    and valid_refund_id(source, reference)):
+                try:
+                    sealed = _dpapi(f'{request}|{source}'.encode('ascii'))
+                except (OSError, AttributeError):
+                    # Keep reporting the approval via the legacy RRN contract on every retry.
+                    print('[UPOS] Refund reference protection unavailable', flush=True)
             if outcome == 'uncertain' and reason == 'review' and self.requires_scan(data):
                 tag = self.carrier_tag(data)
         else:
             outcome, reference = self.debit(data['amount'] * 100)
         with closing(sqlite3.connect(self.journal)) as db, db:
-            db.execute('UPDATE operations SET outcome=?,reference=?,reason=?,carrier_tag=? WHERE request=?',
-                       (outcome, reference, reason, tag, request))
+            db.execute('UPDATE operations SET outcome=?,reference=?,reason=?,carrier_tag=?,refund_source=? WHERE request=?',
+                       (outcome, reference, reason, tag, sealed, request))
         if processor == 'sber' and (outcome in ('approved', 'declined') or tag):
             self.recovery_needed.set()
         if outcome in ('declined', 'uncertain'):
             failure('acquiring', outcome, data)
-        return self.report(request, outcome, reference, data['amount'], quote['reference'], reason)
+        return self.report(request, outcome, reference, data['amount'], quote['reference'], reason, sealed)
 
     def debit_inpas(self, minor):
         bank = self.bank
@@ -432,9 +446,18 @@ class Checkout:
             pass
         return 'uncertain', None
 
-    def report(self, request, outcome, reference, amount, checkout_id, reason=None):
+    def report(self, request, outcome, reference, amount, checkout_id, reason=None, sealed=None):
+        data = {'request_id': request, 'outcome': outcome, 'reference': reference}
+        if sealed is not None:
+            try:
+                owner, source = _dpapi(sealed, decrypt=True).decode('ascii').split('|', 1)
+            except (OSError, AttributeError, ValueError, TypeError):
+                return {'state': 'review'}
+            if owner != request or outcome != 'approved' or not valid_refund_id(source, reference):
+                return {'state': 'review'}
+            data['universal_id'] = source
         try:
-            result = self.remote('acquiring', {'request_id': request, 'outcome': outcome, 'reference': reference})
+            result = self.remote('acquiring', data)
         except urllib.error.HTTPError as error:
             failure('acquiring', 'crm_http', {'request_id': request}, error)
             # Even 409/422 here is after a possible debit. Never suggest a new purchase.
@@ -449,7 +472,7 @@ class Checkout:
                 'declined': {'cancelled'}, 'uncertain': {'review'}}[outcome]:
             return {'state': 'review'}
         with closing(sqlite3.connect(self.journal)) as db, db:
-            db.execute('UPDATE operations SET reported=1 WHERE request=?', (request,))
+            db.execute('UPDATE operations SET reported=1,refund_source=NULL WHERE request=?', (request,))
             more = db.execute(f"SELECT 1 FROM operations WHERE {SAVED_REPORT} LIMIT 1").fetchone()
         if not more:
             self.recovery_needed.clear()
@@ -460,7 +483,7 @@ class Checkout:
     def reconcile(self, request):
         # A retry may only forward an existing bank result.
         with self.lock, closing(sqlite3.connect(self.journal)) as db:
-            row = db.execute('SELECT outcome,reference,amount,checkout_id,reason FROM operations WHERE request=? AND reported=0',
+            row = db.execute('SELECT outcome,reference,amount,checkout_id,reason,refund_source FROM operations WHERE request=? AND reported=0',
                              (request,)).fetchone()
             if row:
                 return self.report(request, *row)
@@ -479,12 +502,12 @@ class Checkout:
         request = None
         try:
             with self.lock, closing(sqlite3.connect(self.journal)) as db:
-                row = db.execute("SELECT request,outcome,reference,amount,checkout_id,reason FROM operations "
+                row = db.execute("SELECT request,outcome,reference,amount,checkout_id,reason,refund_source FROM operations "
                                  f"WHERE {SAVED_REPORT} LIMIT 1").fetchone()
                 if not row:
                     self.recovery_needed.clear()
                     return
-                request, outcome, reference, amount, checkout_id, reason = row
+                request, outcome, reference, amount, checkout_id, reason, sealed = row
                 if (type(amount) is not int or amount <= 0 or type(checkout_id) is not int or checkout_id <= 0
                         or (outcome == 'approved' and not re.fullmatch(r'(?!0{12})[0-9]{12}', reference or ''))
                         or (outcome != 'approved' and reference is not None)):
@@ -494,7 +517,7 @@ class Checkout:
                         or status['amount'] != amount or type(status.get('reference')) is not int
                         or status['reference'] != checkout_id):
                     return {'state': 'review'}
-                return self.report(request, outcome, reference, amount, checkout_id, reason)
+                return self.report(request, outcome, reference, amount, checkout_id, reason, sealed)
         except (ValueError, KeyError, TypeError, AttributeError, OSError, HTTPException, sqlite3.Error) as error:
             failure('recovery', 'recovery_error', {'request_id': request}, error)
             return {'state': 'unavailable'}
